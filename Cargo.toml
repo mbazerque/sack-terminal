@@ -13,7 +13,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts", "wayland", "x11"] }
 egui = "0.31"
 portable-pty = "0.8"
 vte = "0.13"

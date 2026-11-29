@@ -22,6 +22,16 @@ const HEAVY_IGNORED_DIRS: &[&str] = &[
     ".venv",
     "venv",
     "__pycache__",
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".local",
+    ".npm",
+    ".nvm",
+    ".mozilla",
+    ".config",
+    ".var",
+    "snap",
 ];
 
 #[derive(Debug, Error)]
@@ -258,12 +268,22 @@ pub fn scan_workspace_with_git(
 
     // 1. Primera pasada rápida con reglas de `.gitignore` activas para conocer qué rutas NO están ignoradas.
     let mut non_ignored_set = HashSet::new();
+    let max_walk_depth = if git_info.is_repo { 12 } else { 3 };
     let standard_walker = WalkBuilder::new(root)
+        .max_depth(Some(max_walk_depth))
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| entry.file_name().to_str() != Some(".git"))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            !FileNode::is_heavy_dir_name(name)
+        })
         .build();
 
     for entry in standard_walker.flatten() {
@@ -457,7 +477,21 @@ impl WorkspaceWatcher {
             }
         })?;
 
-        watcher.watch(root, RecursiveMode::Recursive)?;
+        // Registrar el directorio raíz en modo no recursivo y solo hacer watch recursivo
+        // en subdirectorios de primer nivel que no sean pesados/ignorados.
+        watcher.watch(root, RecursiveMode::NonRecursive)?;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !FileNode::is_heavy_dir_name(&name_str) && !name_str.starts_with('.') {
+                        let _ = watcher.watch(&path, RecursiveMode::Recursive);
+                    }
+                }
+            }
+        }
 
         thread::spawn(move || {
             while raw_rx.recv().is_ok() {

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use app_config::{
-    AppConfig, RendererBackend, ThemeId, ThemePalette, MAX_GIT_PANEL_HEIGHT, MIN_GIT_PANEL_HEIGHT,
-    MIN_SIDEBAR_WIDTH,
+    AppConfig, Keybinding, RendererBackend, ShortcutAction, ThemeId, ThemePalette,
+    MAX_GIT_PANEL_HEIGHT, MIN_GIT_PANEL_HEIGHT, MIN_SIDEBAR_WIDTH,
 };
 use egui::{
     Color32, Context, CursorIcon, Event, FontFamily, FontId, Key, Margin, Pos2, Rect, Sense,
@@ -538,6 +538,12 @@ impl TabEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Theme,
+    Shortcuts,
+}
+
 pub struct SackTerminalApp {
     config: AppConfig,
     cached_colors: UiColors,
@@ -546,9 +552,14 @@ pub struct SackTerminalApp {
     expanded_dirs: HashSet<PathBuf>,
     git_info: GitInfo,
     watcher: Option<WorkspaceWatcher>,
+    initial_load_rx: Option<std::sync::mpsc::Receiver<(GitInfo, Vec<FileNode>, Option<WorkspaceWatcher>)>>,
     tabs: Vec<TabEntry>,
     active_tab: usize,
     editing_tab: Option<(usize, String, bool)>,
+    settings_open: bool,
+    settings_section: SettingsSection,
+    listening_shortcut: Option<ShortcutAction>,
+    shortcut_notice: Option<String>,
     next_session_num: u64,
     last_canvas_size: (u16, u16),
     last_error: Option<String>,
@@ -561,16 +572,20 @@ impl SackTerminalApp {
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-        let mut git_info = read_git_info(&cwd);
-        let tree_nodes = scan_workspace_with_git(&cwd, &mut git_info).unwrap_or_default();
-        let mut expanded_dirs = HashSet::new();
-        Self::seed_default_expanded(&tree_nodes, &mut expanded_dirs);
-
+        let (init_tx, init_rx) = std::sync::mpsc::channel();
+        let bg_cwd = cwd.clone();
         let repaint_ctx = cc.egui_ctx.clone();
-        let watcher_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        std::thread::spawn(move || {
+            let mut git_info = read_git_info(&bg_cwd);
+            let tree_nodes = scan_workspace_with_git(&bg_cwd, &mut git_info).unwrap_or_default();
+            let watcher_repaint = repaint_ctx.clone();
+            let watcher_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                watcher_repaint.request_repaint();
+            });
+            let watcher = WorkspaceWatcher::new(&bg_cwd, Some(watcher_cb)).ok();
+            let _ = init_tx.send((git_info, tree_nodes, watcher));
             repaint_ctx.request_repaint();
         });
-        let watcher = WorkspaceWatcher::new(&cwd, Some(watcher_cb)).ok();
 
         let initial_size = (36, 115);
 
@@ -578,13 +593,18 @@ impl SackTerminalApp {
             config,
             cached_colors,
             cwd,
-            tree_nodes,
-            expanded_dirs,
-            git_info,
-            watcher,
+            tree_nodes: Vec::new(),
+            expanded_dirs: HashSet::new(),
+            git_info: GitInfo::default(),
+            watcher: None,
+            initial_load_rx: Some(init_rx),
             tabs: Vec::new(),
             active_tab: 0,
             editing_tab: None,
+            settings_open: false,
+            settings_section: SettingsSection::Theme,
+            listening_shortcut: None,
+            shortcut_notice: None,
             next_session_num: 1,
             last_canvas_size: initial_size,
             last_error: None,
@@ -760,11 +780,377 @@ impl SackTerminalApp {
         }
     }
 
+    fn egui_key_to_config_name(key: Key) -> Option<&'static str> {
+        match key {
+            Key::A => Some("A"),
+            Key::B => Some("B"),
+            Key::C => Some("C"),
+            Key::D => Some("D"),
+            Key::E => Some("E"),
+            Key::F => Some("F"),
+            Key::G => Some("G"),
+            Key::H => Some("H"),
+            Key::I => Some("I"),
+            Key::J => Some("J"),
+            Key::K => Some("K"),
+            Key::L => Some("L"),
+            Key::M => Some("M"),
+            Key::N => Some("N"),
+            Key::O => Some("O"),
+            Key::P => Some("P"),
+            Key::Q => Some("Q"),
+            Key::R => Some("R"),
+            Key::S => Some("S"),
+            Key::T => Some("T"),
+            Key::U => Some("U"),
+            Key::V => Some("V"),
+            Key::W => Some("W"),
+            Key::X => Some("X"),
+            Key::Y => Some("Y"),
+            Key::Z => Some("Z"),
+            Key::Num0 => Some("0"),
+            Key::Num1 => Some("1"),
+            Key::Num2 => Some("2"),
+            Key::Num3 => Some("3"),
+            Key::Num4 => Some("4"),
+            Key::Num5 => Some("5"),
+            Key::Num6 => Some("6"),
+            Key::Num7 => Some("7"),
+            Key::Num8 => Some("8"),
+            Key::Num9 => Some("9"),
+            Key::F1 => Some("F1"),
+            Key::F2 => Some("F2"),
+            Key::F3 => Some("F3"),
+            Key::F4 => Some("F4"),
+            Key::F5 => Some("F5"),
+            Key::F6 => Some("F6"),
+            Key::F7 => Some("F7"),
+            Key::F8 => Some("F8"),
+            Key::F9 => Some("F9"),
+            Key::F10 => Some("F10"),
+            Key::F11 => Some("F11"),
+            Key::F12 => Some("F12"),
+            Key::Comma => Some("Comma"),
+            Key::Period => Some("Period"),
+            Key::Slash => Some("Slash"),
+            Key::Backslash => Some("Backslash"),
+            Key::Semicolon => Some("Semicolon"),
+            Key::Quote => Some("Quote"),
+            Key::Backtick => Some("Backtick"),
+            Key::Minus => Some("Minus"),
+            Key::Plus | Key::Equals => Some("Equals"),
+            Key::OpenBracket => Some("OpenBracket"),
+            Key::CloseBracket => Some("CloseBracket"),
+            Key::Tab => Some("Tab"),
+            Key::Space => Some("Space"),
+            Key::Enter => Some("Enter"),
+            Key::Backspace => Some("Backspace"),
+            Key::Delete => Some("Delete"),
+            Key::Insert => Some("Insert"),
+            Key::Home => Some("Home"),
+            Key::End => Some("End"),
+            Key::PageUp => Some("PageUp"),
+            Key::PageDown => Some("PageDown"),
+            Key::ArrowUp => Some("ArrowUp"),
+            Key::ArrowDown => Some("ArrowDown"),
+            Key::ArrowLeft => Some("ArrowLeft"),
+            Key::ArrowRight => Some("ArrowRight"),
+            _ => None,
+        }
+    }
+
+    fn config_name_to_egui_keys(name: &str) -> &'static [Key] {
+        if name.eq_ignore_ascii_case("A") {
+            &[Key::A]
+        } else if name.eq_ignore_ascii_case("B") {
+            &[Key::B]
+        } else if name.eq_ignore_ascii_case("C") {
+            &[Key::C]
+        } else if name.eq_ignore_ascii_case("D") {
+            &[Key::D]
+        } else if name.eq_ignore_ascii_case("E") {
+            &[Key::E]
+        } else if name.eq_ignore_ascii_case("F") {
+            &[Key::F]
+        } else if name.eq_ignore_ascii_case("G") {
+            &[Key::G]
+        } else if name.eq_ignore_ascii_case("H") {
+            &[Key::H]
+        } else if name.eq_ignore_ascii_case("I") {
+            &[Key::I]
+        } else if name.eq_ignore_ascii_case("J") {
+            &[Key::J]
+        } else if name.eq_ignore_ascii_case("K") {
+            &[Key::K]
+        } else if name.eq_ignore_ascii_case("L") {
+            &[Key::L]
+        } else if name.eq_ignore_ascii_case("M") {
+            &[Key::M]
+        } else if name.eq_ignore_ascii_case("N") {
+            &[Key::N]
+        } else if name.eq_ignore_ascii_case("O") {
+            &[Key::O]
+        } else if name.eq_ignore_ascii_case("P") {
+            &[Key::P]
+        } else if name.eq_ignore_ascii_case("Q") {
+            &[Key::Q]
+        } else if name.eq_ignore_ascii_case("R") {
+            &[Key::R]
+        } else if name.eq_ignore_ascii_case("S") {
+            &[Key::S]
+        } else if name.eq_ignore_ascii_case("T") {
+            &[Key::T]
+        } else if name.eq_ignore_ascii_case("U") {
+            &[Key::U]
+        } else if name.eq_ignore_ascii_case("V") {
+            &[Key::V]
+        } else if name.eq_ignore_ascii_case("W") {
+            &[Key::W]
+        } else if name.eq_ignore_ascii_case("X") {
+            &[Key::X]
+        } else if name.eq_ignore_ascii_case("Y") {
+            &[Key::Y]
+        } else if name.eq_ignore_ascii_case("Z") {
+            &[Key::Z]
+        } else if name.eq_ignore_ascii_case("0") || name.eq_ignore_ascii_case("Num0") {
+            &[Key::Num0]
+        } else if name.eq_ignore_ascii_case("1") || name.eq_ignore_ascii_case("Num1") {
+            &[Key::Num1]
+        } else if name.eq_ignore_ascii_case("2") || name.eq_ignore_ascii_case("Num2") {
+            &[Key::Num2]
+        } else if name.eq_ignore_ascii_case("3") || name.eq_ignore_ascii_case("Num3") {
+            &[Key::Num3]
+        } else if name.eq_ignore_ascii_case("4") || name.eq_ignore_ascii_case("Num4") {
+            &[Key::Num4]
+        } else if name.eq_ignore_ascii_case("5") || name.eq_ignore_ascii_case("Num5") {
+            &[Key::Num5]
+        } else if name.eq_ignore_ascii_case("6") || name.eq_ignore_ascii_case("Num6") {
+            &[Key::Num6]
+        } else if name.eq_ignore_ascii_case("7") || name.eq_ignore_ascii_case("Num7") {
+            &[Key::Num7]
+        } else if name.eq_ignore_ascii_case("8") || name.eq_ignore_ascii_case("Num8") {
+            &[Key::Num8]
+        } else if name.eq_ignore_ascii_case("9") || name.eq_ignore_ascii_case("Num9") {
+            &[Key::Num9]
+        } else if name.eq_ignore_ascii_case("F1") {
+            &[Key::F1]
+        } else if name.eq_ignore_ascii_case("F2") {
+            &[Key::F2]
+        } else if name.eq_ignore_ascii_case("F3") {
+            &[Key::F3]
+        } else if name.eq_ignore_ascii_case("F4") {
+            &[Key::F4]
+        } else if name.eq_ignore_ascii_case("F5") {
+            &[Key::F5]
+        } else if name.eq_ignore_ascii_case("F6") {
+            &[Key::F6]
+        } else if name.eq_ignore_ascii_case("F7") {
+            &[Key::F7]
+        } else if name.eq_ignore_ascii_case("F8") {
+            &[Key::F8]
+        } else if name.eq_ignore_ascii_case("F9") {
+            &[Key::F9]
+        } else if name.eq_ignore_ascii_case("F10") {
+            &[Key::F10]
+        } else if name.eq_ignore_ascii_case("F11") {
+            &[Key::F11]
+        } else if name.eq_ignore_ascii_case("F12") {
+            &[Key::F12]
+        } else if name.eq_ignore_ascii_case("Comma") || name == "," {
+            &[Key::Comma]
+        } else if name.eq_ignore_ascii_case("Period") || name == "." {
+            &[Key::Period]
+        } else if name.eq_ignore_ascii_case("Slash") || name == "/" {
+            &[Key::Slash]
+        } else if name.eq_ignore_ascii_case("Backslash") || name == "\\" {
+            &[Key::Backslash]
+        } else if name.eq_ignore_ascii_case("Semicolon") || name == ";" {
+            &[Key::Semicolon]
+        } else if name.eq_ignore_ascii_case("Quote") || name == "'" {
+            &[Key::Quote]
+        } else if name.eq_ignore_ascii_case("Backtick") || name == "`" {
+            &[Key::Backtick]
+        } else if name.eq_ignore_ascii_case("Minus") || name == "-" {
+            &[Key::Minus]
+        } else if name.eq_ignore_ascii_case("Equals")
+            || name.eq_ignore_ascii_case("Plus")
+            || name == "="
+            || name == "+"
+        {
+            &[Key::Equals, Key::Plus]
+        } else if name.eq_ignore_ascii_case("OpenBracket") || name == "[" {
+            &[Key::OpenBracket]
+        } else if name.eq_ignore_ascii_case("CloseBracket") || name == "]" {
+            &[Key::CloseBracket]
+        } else if name.eq_ignore_ascii_case("Tab") {
+            &[Key::Tab]
+        } else if name.eq_ignore_ascii_case("Space") {
+            &[Key::Space]
+        } else if name.eq_ignore_ascii_case("Enter") {
+            &[Key::Enter]
+        } else if name.eq_ignore_ascii_case("Backspace") {
+            &[Key::Backspace]
+        } else if name.eq_ignore_ascii_case("Delete") {
+            &[Key::Delete]
+        } else if name.eq_ignore_ascii_case("Insert") {
+            &[Key::Insert]
+        } else if name.eq_ignore_ascii_case("Home") {
+            &[Key::Home]
+        } else if name.eq_ignore_ascii_case("End") {
+            &[Key::End]
+        } else if name.eq_ignore_ascii_case("PageUp") {
+            &[Key::PageUp]
+        } else if name.eq_ignore_ascii_case("PageDown") {
+            &[Key::PageDown]
+        } else if name.eq_ignore_ascii_case("ArrowUp") {
+            &[Key::ArrowUp]
+        } else if name.eq_ignore_ascii_case("ArrowDown") {
+            &[Key::ArrowDown]
+        } else if name.eq_ignore_ascii_case("ArrowLeft") {
+            &[Key::ArrowLeft]
+        } else if name.eq_ignore_ascii_case("ArrowRight") {
+            &[Key::ArrowRight]
+        } else {
+            &[]
+        }
+    }
+
+    fn consume_configured_keybinding(
+        input: &mut egui::InputState,
+        kb: &Keybinding,
+        allow_extra_shift: bool,
+    ) -> bool {
+        let keys = Self::config_name_to_egui_keys(&kb.key);
+        let mods = egui::Modifiers {
+            ctrl: kb.ctrl,
+            shift: kb.shift,
+            alt: kb.alt,
+            ..Default::default()
+        };
+        for &k in keys {
+            if input.consume_key(mods, k) {
+                return true;
+            }
+            if allow_extra_shift && !kb.shift {
+                let shift_mods = egui::Modifiers {
+                    ctrl: kb.ctrl,
+                    shift: true,
+                    alt: kb.alt,
+                    ..Default::default()
+                };
+                if input.consume_key(shift_mods, k) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn handle_keyboard_input(&mut self, ctx: &Context) {
         if self.editing_tab.is_some() {
             return;
         }
 
+        if self.settings_open {
+            if let Some(target_action) = self.listening_shortcut {
+                let mut captured: Option<Keybinding> = None;
+                let mut cancel_listen = false;
+
+                ctx.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                        cancel_listen = true;
+                        return;
+                    }
+                    for event in &input.events {
+                        if let Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if *key == Key::Escape && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                                cancel_listen = true;
+                                break;
+                            }
+                            let is_fn_key = matches!(
+                                key,
+                                Key::F1
+                                    | Key::F2
+                                    | Key::F3
+                                    | Key::F4
+                                    | Key::F5
+                                    | Key::F6
+                                    | Key::F7
+                                    | Key::F8
+                                    | Key::F9
+                                    | Key::F10
+                                    | Key::F11
+                                    | Key::F12
+                            );
+                            if (modifiers.ctrl || modifiers.alt || modifiers.shift || is_fn_key)
+                                && Self::egui_key_to_config_name(*key).is_some()
+                            {
+                                if let Some(key_name) = Self::egui_key_to_config_name(*key) {
+                                    captured = Some(Keybinding::new(
+                                        modifiers.ctrl,
+                                        modifiers.shift,
+                                        modifiers.alt,
+                                        key_name,
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                if cancel_listen {
+                    self.listening_shortcut = None;
+                    self.shortcut_notice = None;
+                    ctx.request_repaint();
+                } else if let Some(new_kb) = captured {
+                    if let Some(conflict_action) =
+                        self.config.keybindings.find_conflict(target_action, &new_kb)
+                    {
+                        self.shortcut_notice = Some(format!(
+                            "Colisión: {} ya está asignado a '{}'",
+                            new_kb.display_label(),
+                            conflict_action.label()
+                        ));
+                    } else {
+                        if let Err(err) = self.config.set_keybinding(target_action, new_kb) {
+                            self.last_error = Some(err.to_string());
+                        }
+                        self.listening_shortcut = None;
+                        self.shortcut_notice = None;
+                    }
+                    ctx.request_repaint();
+                }
+                return;
+            }
+
+            let open_settings_kb = self.config.keybindings.open_settings.clone();
+            let mut close_settings = false;
+            ctx.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, Key::Escape)
+                    || Self::consume_configured_keybinding(input, &open_settings_kb, false)
+                {
+                    close_settings = true;
+                }
+            });
+            if close_settings {
+                self.settings_open = false;
+                self.listening_shortcut = None;
+                self.shortcut_notice = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let kb_cfg = self.config.keybindings.clone();
+
+        let mut open_settings_requested = false;
         let mut spawn_requested = false;
         let mut split_vert_requested = false;
         let mut split_horiz_requested = false;
@@ -791,87 +1177,38 @@ impl SackTerminalApp {
             .is_some();
 
         ctx.input_mut(|input| {
-            // Zoom shortcuts (Ctrl+Plus / Ctrl+Equals, Ctrl+Minus, Ctrl+0 / Ctrl+Num0)
-            if input.consume_key(egui::Modifiers::CTRL, Key::Plus)
-                || input.consume_key(
-                    egui::Modifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                    Key::Plus,
-                )
-                || input.consume_key(egui::Modifiers::CTRL, Key::Equals)
-                || input.consume_key(
-                    egui::Modifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                    Key::Equals,
-                )
-            {
+            if Self::consume_configured_keybinding(input, &kb_cfg.open_settings, false) {
+                open_settings_requested = true;
+                return;
+            }
+
+            if Self::consume_configured_keybinding(input, &kb_cfg.zoom_in, true) {
                 zoom_in_requested = true;
-            } else if input.consume_key(egui::Modifiers::CTRL, Key::Minus)
-                || input.consume_key(
-                    egui::Modifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                    Key::Minus,
-                )
-            {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.zoom_out, true) {
                 zoom_out_requested = true;
-            } else if input.consume_key(egui::Modifiers::CTRL, Key::Num0) {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.zoom_reset, false) {
                 zoom_reset_requested = true;
             }
 
-            // Copy shortcut (Ctrl+Shift+C) when selection is active
             if has_active_selection
-                && input.consume_key(
-                    egui::Modifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                    Key::C,
-                )
+                && Self::consume_configured_keybinding(input, &kb_cfg.copy, false)
             {
                 copy_selection_requested = true;
             }
 
-            // Split shortcuts (Ctrl+Shift+D: vertical, Ctrl+Shift+E: horizontal)
-            if input.consume_key(
-                egui::Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Default::default()
-                },
-                Key::D,
-            ) {
+            if Self::consume_configured_keybinding(input, &kb_cfg.paste, false) {
+                request_clipboard_paste = true;
+            }
+
+            if Self::consume_configured_keybinding(input, &kb_cfg.split_vertical, false) {
                 split_vert_requested = true;
-            } else if input.consume_key(
-                egui::Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Default::default()
-                },
-                Key::E,
-            ) {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.split_horizontal, false) {
                 split_horiz_requested = true;
-            } else if input.consume_key(
-                egui::Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Default::default()
-                },
-                Key::W,
-            ) {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.close_pane, false) {
                 close_pane_requested = true;
-            } else if input.consume_key(egui::Modifiers::CTRL, Key::T) {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.new_tab, false) {
                 spawn_requested = true;
-            } else if input.consume_key(egui::Modifiers::CTRL, Key::W) {
+            } else if Self::consume_configured_keybinding(input, &kb_cfg.close_tab, false) {
                 close_tab_requested = true;
             }
 
@@ -930,7 +1267,8 @@ impl SackTerminalApp {
                 }
             }
 
-            if spawn_requested
+            if open_settings_requested
+                || spawn_requested
                 || split_vert_requested
                 || split_horiz_requested
                 || close_pane_requested
@@ -944,6 +1282,7 @@ impl SackTerminalApp {
                 || zoom_out_requested
                 || zoom_reset_requested
                 || copy_selection_requested
+                || request_clipboard_paste
             {
                 return;
             }
@@ -1062,6 +1401,14 @@ impl SackTerminalApp {
                 }
             }
         });
+
+        if open_settings_requested {
+            self.settings_open = true;
+            self.listening_shortcut = None;
+            self.shortcut_notice = None;
+            ctx.request_repaint();
+            return;
+        }
 
         if copy_selection_requested {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1705,20 +2052,20 @@ impl SackTerminalApp {
             colors.muted_text,
         );
 
-        // Cálculo de zonas derechas (Controles de ventana + Selector de tema)
+        // Cálculo de zonas derechas (Controles de ventana + Botón discreto de Settings)
         let win_btn_w = 38.0;
         let win_controls_w = win_btn_w * 3.0;
         let win_controls_start_x = rect.max.x - win_controls_w;
 
-        let theme_width = 132.0;
-        let theme_start_x = win_controls_start_x - theme_width - 6.0;
+        let settings_btn_w = 36.0;
+        let settings_start_x = win_controls_start_x - settings_btn_w - 4.0;
 
         // 2. Centro-izquierda (Pestañas estilo Chrome y botón '+'), respetando x >= sidebar_width + 1.0
         let mut x_cursor = rect.min.x + sidebar_width + 1.0;
         let plus_btn_w = 30.0;
         let min_drag_gap = 28.0;
         let avail_tabs_width =
-            (theme_start_x - x_cursor - plus_btn_w - min_drag_gap).max(72.0);
+            (settings_start_x - x_cursor - plus_btn_w - min_drag_gap).max(72.0);
         let tab_count = (self.tabs.len().max(1)) as f32;
         let tab_width = (avail_tabs_width / tab_count).clamp(72.0, 165.0);
         let font_id = FontId::new(12.0, FontFamily::Monospace);
@@ -1728,7 +2075,7 @@ impl SackTerminalApp {
         let mut tab_to_start_edit: Option<(usize, String)> = None;
         let mut commit_edit: Option<(usize, String)> = None;
         let mut cancel_edit = false;
-        let mut new_theme_selected: Option<ThemeId> = None;
+        let mut toggle_settings = false;
         let mut active_tab_span: Option<(f32, f32)> = None;
 
         let tab_top_pad = 5.0;
@@ -1938,7 +2285,7 @@ impl SackTerminalApp {
         x_cursor = plus_rect.max.x;
 
         // 3. Zona de arrastre (StartDrag y doble clic para maximizar/restaurar) en todo el espacio libre
-        let drag_end_x = theme_start_x.max(x_cursor);
+        let drag_end_x = settings_start_x.max(x_cursor);
         if drag_end_x > x_cursor {
             let drag_rect = Rect::from_min_max(
                 Pos2::new(x_cursor, rect.min.y),
@@ -1954,45 +2301,38 @@ impl SackTerminalApp {
             }
         }
 
-        // 4. Selector minimalista de Tema (estilo plano sin recuadro/borde pesado)
-        let theme_rect = Rect::from_min_size(
-            Pos2::new(theme_start_x, rect.min.y + 6.0),
-            Vec2::new(theme_width, h - 12.0),
+        // 4. Botón discreto de Settings (⚙)
+        let settings_rect = Rect::from_min_size(
+            Pos2::new(settings_start_x, rect.min.y),
+            Vec2::new(settings_btn_w, h),
         );
-        let mut theme_child_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(theme_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        let settings_resp = ui.interact(
+            settings_rect,
+            ui.make_persistent_id("titlebar_settings_btn"),
+            Sense::click(),
         );
-        {
-            let visuals = theme_child_ui.visuals_mut();
-            visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-            visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, colors.muted_text);
-            visuals.widgets.hovered.bg_fill = colors.row_hover_bg;
-            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, colors.header_text);
-            visuals.widgets.active.bg_fill = colors.row_hover_bg;
-            visuals.widgets.active.bg_stroke = Stroke::NONE;
-            visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, colors.header_text);
-            visuals.widgets.open.bg_fill = colors.row_hover_bg;
-            visuals.widgets.open.bg_stroke = Stroke::NONE;
-            visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, colors.header_text);
+        if settings_resp.hovered() || self.settings_open {
+            painter.rect_filled(settings_rect, 0.0, colors.row_hover_bg);
         }
-        egui::ComboBox::from_id_salt("app_theme_selector")
-            .selected_text(format!("◐ {}", self.config.theme_id.display_name()))
-            .width(theme_width - 4.0)
-            .show_ui(&mut theme_child_ui, |combo_ui| {
-                for &theme in ThemeId::all() {
-                    let is_selected = self.config.theme_id == theme;
-                    if combo_ui
-                        .selectable_label(is_selected, theme.display_name())
-                        .clicked()
-                    {
-                        new_theme_selected = Some(theme);
-                    }
-                }
-            });
+        if settings_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        }
+        painter.text(
+            settings_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "⚙",
+            FontId::new(13.5, FontFamily::Monospace),
+            if self.settings_open {
+                colors.accent
+            } else if settings_resp.hovered() {
+                colors.header_text
+            } else {
+                colors.muted_text
+            },
+        );
+        if settings_resp.clicked() {
+            toggle_settings = true;
+        }
 
         // 5. Botones custom minimalistas de ventana (— minimizar, □ maximizar/restaurar, × cerrar)
         let min_rect = Rect::from_min_size(
@@ -2141,8 +2481,11 @@ impl SackTerminalApp {
             );
         }
 
-        if let Some(theme) = new_theme_selected {
-            self.change_theme(ctx, theme);
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
+            self.listening_shortcut = None;
+            self.shortcut_notice = None;
+            ctx.request_repaint();
         }
         if plus_resp.clicked() {
             let (rows, cols) = self.last_canvas_size;
@@ -2920,10 +3263,473 @@ impl SackTerminalApp {
 
         (fg_rgb, bg_rgb)
     }
+
+    fn render_settings_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &Context,
+        full_rect: Rect,
+        colors: &UiColors,
+    ) {
+        let backdrop_color = Color32::from_rgba_unmultiplied(0, 0, 0, 145);
+        ui.painter().rect_filled(full_rect, 0.0, backdrop_color);
+
+        let modal_w = 500.0_f32.min((full_rect.width() - 40.0).max(320.0));
+        let modal_h = 460.0_f32.min((full_rect.height() - 40.0).max(280.0));
+        let modal_rect = Rect::from_center_size(full_rect.center(), Vec2::new(modal_w, modal_h));
+
+        // Capture clicks outside the modal to close it, and block events inside from leaking to terminal
+        let backdrop_resp = ui.interact(
+            full_rect,
+            ui.make_persistent_id("settings_modal_backdrop"),
+            Sense::click_and_drag(),
+        );
+        if backdrop_resp.clicked() {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !modal_rect.contains(pos) {
+                    self.settings_open = false;
+                    self.listening_shortcut = None;
+                    self.shortcut_notice = None;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+
+        let painter = ui.painter_at(modal_rect);
+        painter.rect_filled(modal_rect, 4.0, colors.sidebar_bg);
+        painter.rect_stroke(
+            modal_rect,
+            4.0,
+            Stroke::new(1.0_f32, colors.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let header_h = 38.0;
+        let header_rect = Rect::from_min_size(modal_rect.min, Vec2::new(modal_w, header_h));
+        painter.line_segment(
+            [
+                Pos2::new(header_rect.min.x, header_rect.max.y),
+                Pos2::new(header_rect.max.x, header_rect.max.y),
+            ],
+            Stroke::new(1.0_f32, colors.border),
+        );
+
+        let tab_font = FontId::new(12.0, FontFamily::Monospace);
+
+        // Two clean sections in header: Tema & Atajos
+        let tab_theme_rect = Rect::from_min_size(
+            Pos2::new(header_rect.min.x + 12.0, header_rect.min.y),
+            Vec2::new(76.0, header_h),
+        );
+        let tab_shortcuts_rect = Rect::from_min_size(
+            Pos2::new(tab_theme_rect.max.x + 8.0, header_rect.min.y),
+            Vec2::new(84.0, header_h),
+        );
+
+        let tab_theme_resp = ui.interact(
+            tab_theme_rect,
+            ui.make_persistent_id("settings_tab_theme"),
+            Sense::click(),
+        );
+        let tab_shortcuts_resp = ui.interact(
+            tab_shortcuts_rect,
+            ui.make_persistent_id("settings_tab_shortcuts"),
+            Sense::click(),
+        );
+
+        if tab_theme_resp.hovered() || tab_shortcuts_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+        }
+
+        if tab_theme_resp.clicked() {
+            self.settings_section = SettingsSection::Theme;
+            self.listening_shortcut = None;
+            self.shortcut_notice = None;
+        }
+        if tab_shortcuts_resp.clicked() {
+            self.settings_section = SettingsSection::Shortcuts;
+        }
+
+        let is_theme_sec = self.settings_section == SettingsSection::Theme;
+        painter.text(
+            tab_theme_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Tema",
+            tab_font.clone(),
+            if is_theme_sec {
+                colors.header_text
+            } else if tab_theme_resp.hovered() {
+                colors.file_text
+            } else {
+                colors.muted_text
+            },
+        );
+        if is_theme_sec {
+            painter.line_segment(
+                [
+                    Pos2::new(tab_theme_rect.min.x + 8.0, header_rect.max.y - 1.0),
+                    Pos2::new(tab_theme_rect.max.x - 8.0, header_rect.max.y - 1.0),
+                ],
+                Stroke::new(2.0_f32, colors.accent),
+            );
+        }
+
+        let is_shortcuts_sec = self.settings_section == SettingsSection::Shortcuts;
+        painter.text(
+            tab_shortcuts_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Atajos",
+            tab_font,
+            if is_shortcuts_sec {
+                colors.header_text
+            } else if tab_shortcuts_resp.hovered() {
+                colors.file_text
+            } else {
+                colors.muted_text
+            },
+        );
+        if is_shortcuts_sec {
+            painter.line_segment(
+                [
+                    Pos2::new(tab_shortcuts_rect.min.x + 8.0, header_rect.max.y - 1.0),
+                    Pos2::new(tab_shortcuts_rect.max.x - 8.0, header_rect.max.y - 1.0),
+                ],
+                Stroke::new(2.0_f32, colors.accent),
+            );
+        }
+
+        // Close button (×)
+        let close_rect = Rect::from_min_size(
+            Pos2::new(header_rect.max.x - 36.0, header_rect.min.y),
+            Vec2::new(36.0, header_h),
+        );
+        let close_resp = ui.interact(
+            close_rect,
+            ui.make_persistent_id("settings_modal_close_btn"),
+            Sense::click(),
+        );
+        if close_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+            painter.rect_filled(
+                Rect::from_center_size(close_rect.center(), Vec2::new(24.0, 24.0)),
+                3.0,
+                colors.row_hover_bg,
+            );
+        }
+        painter.text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            FontId::new(15.0, FontFamily::Monospace),
+            if close_resp.hovered() {
+                colors.header_text
+            } else {
+                colors.muted_text
+            },
+        );
+        if close_resp.clicked() {
+            self.settings_open = false;
+            self.listening_shortcut = None;
+            self.shortcut_notice = None;
+            ctx.request_repaint();
+            return;
+        }
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(modal_rect.min.x + 14.0, header_rect.max.y + 12.0),
+            Pos2::new(modal_rect.max.x - 14.0, modal_rect.max.y - 12.0),
+        );
+
+        match self.settings_section {
+            SettingsSection::Theme => {
+                let mut selected_theme: Option<ThemeId> = None;
+                let row_h = 42.0;
+                let row_gap = 8.0;
+                let mut y = body_rect.min.y;
+
+                for &theme in ThemeId::all() {
+                    let is_active = self.config.theme_id == theme;
+                    let item_rect =
+                        Rect::from_min_size(Pos2::new(body_rect.min.x, y), Vec2::new(body_rect.width(), row_h));
+                    let item_resp = ui.interact(
+                        item_rect,
+                        ui.make_persistent_id(("settings_theme_item", theme.as_str())),
+                        Sense::click(),
+                    );
+                    if item_resp.hovered() {
+                        ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                    }
+
+                    let item_bg = if is_active {
+                        colors.tab_active_bg
+                    } else if item_resp.hovered() {
+                        colors.row_hover_bg
+                    } else {
+                        colors.terminal_bg
+                    };
+                    let item_border = if is_active {
+                        colors.accent
+                    } else {
+                        colors.border
+                    };
+
+                    painter.rect_filled(item_rect, 3.0, item_bg);
+                    painter.rect_stroke(
+                        item_rect,
+                        3.0,
+                        Stroke::new(1.0_f32, item_border),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Minimalist color swatches for the theme palette
+                    let p = theme.palette();
+                    let swatch_colors = [
+                        p.terminal_bg_rgb(),
+                        p.accent_color_rgb(),
+                        p.text_main_rgb(),
+                    ];
+                    for (s_idx, rgb) in swatch_colors.iter().enumerate() {
+                        let sw_center = Pos2::new(
+                            item_rect.min.x + 18.0 + (s_idx as f32) * 14.0,
+                            item_rect.center().y,
+                        );
+                        painter.circle_filled(
+                            sw_center,
+                            4.5,
+                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                        );
+                        painter.circle_stroke(
+                            sw_center,
+                            4.5,
+                            Stroke::new(1.0_f32, colors.border),
+                        );
+                    }
+
+                    painter.text(
+                        Pos2::new(item_rect.min.x + 66.0, item_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        theme.display_name(),
+                        FontId::new(12.5, FontFamily::Monospace),
+                        if is_active {
+                            colors.header_text
+                        } else {
+                            colors.file_text
+                        },
+                    );
+
+                    if is_active {
+                        painter.text(
+                            Pos2::new(item_rect.max.x - 14.0, item_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "Activo",
+                            FontId::new(11.0, FontFamily::Monospace),
+                            colors.accent,
+                        );
+                    }
+
+                    if item_resp.clicked() && !is_active {
+                        selected_theme = Some(theme);
+                    }
+
+                    y += row_h + row_gap;
+                }
+
+                if let Some(new_theme) = selected_theme {
+                    self.change_theme(ctx, new_theme);
+                }
+            }
+            SettingsSection::Shortcuts => {
+                let footer_h = 34.0;
+                let list_rect = Rect::from_min_max(
+                    body_rect.min,
+                    Pos2::new(body_rect.max.x, (body_rect.max.y - footer_h - 6.0).max(body_rect.min.y + 40.0)),
+                );
+                let footer_rect = Rect::from_min_max(
+                    Pos2::new(body_rect.min.x, body_rect.max.y - footer_h),
+                    body_rect.max,
+                );
+
+                let mut toggle_listen: Option<ShortcutAction> = None;
+
+                let mut list_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(list_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_shortcuts_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut list_ui, |scroll_ui| {
+                        let row_w = scroll_ui.available_width().max(200.0);
+                        let row_h = 28.0;
+                        let label_font = FontId::new(11.5, FontFamily::Monospace);
+                        let key_font = FontId::new(11.0, FontFamily::Monospace);
+
+                        for &action in ShortcutAction::all() {
+                            let is_listening = self.listening_shortcut == Some(action);
+                            let (row_rect, _) = scroll_ui
+                                .allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+
+                            let btn_w = 152.0;
+                            let btn_rect = Rect::from_min_size(
+                                Pos2::new(row_rect.max.x - btn_w, row_rect.min.y + 2.0),
+                                Vec2::new(btn_w, row_h - 4.0),
+                            );
+                            let btn_resp = scroll_ui.interact(
+                                btn_rect,
+                                scroll_ui.make_persistent_id(("shortcut_bind_btn", action.label())),
+                                Sense::click(),
+                            );
+                            if btn_resp.hovered() {
+                                scroll_ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                            }
+                            if btn_resp.clicked() {
+                                toggle_listen = Some(action);
+                            }
+
+                            if scroll_ui.is_rect_visible(row_rect) {
+                                let r_painter = scroll_ui.painter_at(row_rect);
+                                r_painter.text(
+                                    Pos2::new(row_rect.min.x + 4.0, row_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    action.label(),
+                                    label_font.clone(),
+                                    colors.file_text,
+                                );
+
+                                let btn_bg = if is_listening {
+                                    colors.tab_active_bg
+                                } else if btn_resp.hovered() {
+                                    colors.row_hover_bg
+                                } else {
+                                    colors.terminal_bg
+                                };
+                                let btn_border = if is_listening {
+                                    colors.accent
+                                } else {
+                                    colors.border
+                                };
+                                r_painter.rect_filled(btn_rect, 3.0, btn_bg);
+                                r_painter.rect_stroke(
+                                    btn_rect,
+                                    3.0,
+                                    Stroke::new(1.0_f32, btn_border),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let kb_text = if is_listening {
+                                    String::from("Presiona teclas...")
+                                } else {
+                                    self.config.keybindings.get(action).display_label()
+                                };
+                                r_painter.text(
+                                    btn_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    kb_text,
+                                    key_font.clone(),
+                                    if is_listening {
+                                        colors.accent
+                                    } else {
+                                        colors.header_text
+                                    },
+                                );
+                            }
+                        }
+                    });
+
+                if let Some(act) = toggle_listen {
+                    if self.listening_shortcut == Some(act) {
+                        self.listening_shortcut = None;
+                    } else {
+                        self.listening_shortcut = Some(act);
+                    }
+                    self.shortcut_notice = None;
+                    ctx.request_repaint();
+                }
+
+                // Footer: notice message on the left, "Restaurar por defecto" button on the right
+                let reset_w = 156.0;
+                let reset_rect = Rect::from_min_size(
+                    Pos2::new(footer_rect.max.x - reset_w, footer_rect.min.y + 4.0),
+                    Vec2::new(reset_w, footer_h - 6.0),
+                );
+                let reset_resp = ui.interact(
+                    reset_rect,
+                    ui.make_persistent_id("settings_reset_shortcuts_btn"),
+                    Sense::click(),
+                );
+                if reset_resp.hovered() {
+                    ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                }
+                painter.rect_filled(
+                    reset_rect,
+                    3.0,
+                    if reset_resp.hovered() {
+                        colors.row_hover_bg
+                    } else {
+                        colors.terminal_bg
+                    },
+                );
+                painter.rect_stroke(
+                    reset_rect,
+                    3.0,
+                    Stroke::new(1.0_f32, colors.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    reset_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Restaurar por defecto",
+                    FontId::new(11.0, FontFamily::Monospace),
+                    if reset_resp.hovered() {
+                        colors.header_text
+                    } else {
+                        colors.muted_text
+                    },
+                );
+
+                if let Some(ref notice) = self.shortcut_notice {
+                    let notice_font = FontId::new(10.5, FontFamily::Monospace);
+                    let max_notice_w = (reset_rect.min.x - footer_rect.min.x - 8.0).max(20.0);
+                    let truncated =
+                        Self::truncate_with_ellipsis(ui, notice, &notice_font, max_notice_w);
+                    painter.text(
+                        Pos2::new(footer_rect.min.x + 2.0, reset_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        truncated,
+                        notice_font,
+                        colors.git_modified,
+                    );
+                }
+
+                if reset_resp.clicked() {
+                    self.listening_shortcut = None;
+                    self.shortcut_notice = None;
+                    if let Err(err) = self.config.reset_keybindings_to_default() {
+                        self.last_error = Some(err.to_string());
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for SackTerminalApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(ref rx) = self.initial_load_rx {
+            if let Ok((git_info, tree_nodes, watcher)) = rx.try_recv() {
+                Self::seed_default_expanded(&tree_nodes, &mut self.expanded_dirs);
+                self.git_info = git_info;
+                self.tree_nodes = tree_nodes;
+                self.watcher = watcher;
+                self.initial_load_rx = None;
+            }
+        }
+
         if let Some(ref watcher) = self.watcher {
             if watcher.try_recv_change() {
                 self.refresh_workspace();
@@ -2974,6 +3780,11 @@ impl eframe::App for SackTerminalApp {
                 self.render_title_bar(ui, ctx, titlebar_rect, sidebar_width, &colors);
                 self.render_terminal_canvas(ui, ctx, canvas_rect, &colors);
                 self.render_sidebar(ui, ctx, sidebar_rect, &colors);
+
+                if self.settings_open {
+                    let latest_colors = self.cached_colors;
+                    self.render_settings_modal(ui, ctx, full_rect, &latest_colors);
+                }
 
                 if !is_maximized {
                     ui.painter().rect_stroke(

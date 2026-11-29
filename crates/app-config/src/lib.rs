@@ -291,6 +291,224 @@ fn default_git_panel_height() -> f32 {
     DEFAULT_GIT_PANEL_HEIGHT
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keybinding {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+    pub key: String,
+}
+
+impl Keybinding {
+    pub fn new(ctrl: bool, shift: bool, alt: bool, key: &str) -> Self {
+        Self {
+            ctrl,
+            shift,
+            alt,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        parts.push(&self.key);
+        parts.join(" + ")
+    }
+
+    pub fn is_same_chord(&self, other: &Self) -> bool {
+        self.ctrl == other.ctrl
+            && self.shift == other.shift
+            && self.alt == other.alt
+            && self.key.eq_ignore_ascii_case(&other.key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    NewTab,
+    CloseTab,
+    SplitVertical,
+    SplitHorizontal,
+    ClosePane,
+    Copy,
+    Paste,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    pub fn all() -> &'static [ShortcutAction] {
+        &[
+            Self::NewTab,
+            Self::CloseTab,
+            Self::SplitVertical,
+            Self::SplitHorizontal,
+            Self::ClosePane,
+            Self::Copy,
+            Self::Paste,
+            Self::ZoomIn,
+            Self::ZoomOut,
+            Self::ZoomReset,
+            Self::OpenSettings,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NewTab => "Nueva pestaña",
+            Self::CloseTab => "Cerrar pestaña",
+            Self::SplitVertical => "Dividir vertical",
+            Self::SplitHorizontal => "Dividir horizontal",
+            Self::ClosePane => "Cerrar panel",
+            Self::Copy => "Copiar selección",
+            Self::Paste => "Pegar",
+            Self::ZoomIn => "Acercar (Zoom In)",
+            Self::ZoomOut => "Alejar (Zoom Out)",
+            Self::ZoomReset => "Restaurar zoom",
+            Self::OpenSettings => "Abrir Settings",
+        }
+    }
+}
+
+fn default_kb_new_tab() -> Keybinding {
+    Keybinding::new(true, false, false, "T")
+}
+fn default_kb_close_tab() -> Keybinding {
+    Keybinding::new(true, false, false, "W")
+}
+fn default_kb_split_vertical() -> Keybinding {
+    Keybinding::new(true, true, false, "D")
+}
+fn default_kb_split_horizontal() -> Keybinding {
+    Keybinding::new(true, true, false, "E")
+}
+fn default_kb_close_pane() -> Keybinding {
+    Keybinding::new(true, true, false, "W")
+}
+fn default_kb_copy() -> Keybinding {
+    Keybinding::new(true, true, false, "C")
+}
+fn default_kb_paste() -> Keybinding {
+    Keybinding::new(true, false, false, "V")
+}
+fn default_kb_zoom_in() -> Keybinding {
+    Keybinding::new(true, false, false, "Equals")
+}
+fn default_kb_zoom_out() -> Keybinding {
+    Keybinding::new(true, false, false, "Minus")
+}
+fn default_kb_zoom_reset() -> Keybinding {
+    Keybinding::new(true, false, false, "0")
+}
+fn default_kb_open_settings() -> Keybinding {
+    Keybinding::new(true, false, false, "Comma")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindingsConfig {
+    #[serde(default = "default_kb_new_tab")]
+    pub new_tab: Keybinding,
+    #[serde(default = "default_kb_close_tab")]
+    pub close_tab: Keybinding,
+    #[serde(default = "default_kb_split_vertical")]
+    pub split_vertical: Keybinding,
+    #[serde(default = "default_kb_split_horizontal")]
+    pub split_horizontal: Keybinding,
+    #[serde(default = "default_kb_close_pane")]
+    pub close_pane: Keybinding,
+    #[serde(default = "default_kb_copy")]
+    pub copy: Keybinding,
+    #[serde(default = "default_kb_paste")]
+    pub paste: Keybinding,
+    #[serde(default = "default_kb_zoom_in")]
+    pub zoom_in: Keybinding,
+    #[serde(default = "default_kb_zoom_out")]
+    pub zoom_out: Keybinding,
+    #[serde(default = "default_kb_zoom_reset")]
+    pub zoom_reset: Keybinding,
+    #[serde(default = "default_kb_open_settings")]
+    pub open_settings: Keybinding,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            new_tab: default_kb_new_tab(),
+            close_tab: default_kb_close_tab(),
+            split_vertical: default_kb_split_vertical(),
+            split_horizontal: default_kb_split_horizontal(),
+            close_pane: default_kb_close_pane(),
+            copy: default_kb_copy(),
+            paste: default_kb_paste(),
+            zoom_in: default_kb_zoom_in(),
+            zoom_out: default_kb_zoom_out(),
+            zoom_reset: default_kb_zoom_reset(),
+            open_settings: default_kb_open_settings(),
+        }
+    }
+}
+
+impl KeybindingsConfig {
+    pub fn get(&self, action: ShortcutAction) -> &Keybinding {
+        match action {
+            ShortcutAction::NewTab => &self.new_tab,
+            ShortcutAction::CloseTab => &self.close_tab,
+            ShortcutAction::SplitVertical => &self.split_vertical,
+            ShortcutAction::SplitHorizontal => &self.split_horizontal,
+            ShortcutAction::ClosePane => &self.close_pane,
+            ShortcutAction::Copy => &self.copy,
+            ShortcutAction::Paste => &self.paste,
+            ShortcutAction::ZoomIn => &self.zoom_in,
+            ShortcutAction::ZoomOut => &self.zoom_out,
+            ShortcutAction::ZoomReset => &self.zoom_reset,
+            ShortcutAction::OpenSettings => &self.open_settings,
+        }
+    }
+
+    pub fn set(&mut self, action: ShortcutAction, binding: Keybinding) {
+        match action {
+            ShortcutAction::NewTab => self.new_tab = binding,
+            ShortcutAction::CloseTab => self.close_tab = binding,
+            ShortcutAction::SplitVertical => self.split_vertical = binding,
+            ShortcutAction::SplitHorizontal => self.split_horizontal = binding,
+            ShortcutAction::ClosePane => self.close_pane = binding,
+            ShortcutAction::Copy => self.copy = binding,
+            ShortcutAction::Paste => self.paste = binding,
+            ShortcutAction::ZoomIn => self.zoom_in = binding,
+            ShortcutAction::ZoomOut => self.zoom_out = binding,
+            ShortcutAction::ZoomReset => self.zoom_reset = binding,
+            ShortcutAction::OpenSettings => self.open_settings = binding,
+        }
+    }
+
+    pub fn find_conflict(
+        &self,
+        target_action: ShortcutAction,
+        candidate: &Keybinding,
+    ) -> Option<ShortcutAction> {
+        for &act in ShortcutAction::all() {
+            if act != target_action && self.get(act).is_same_chord(candidate) {
+                return Some(act);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     #[serde(default)]
@@ -306,6 +524,8 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     #[serde(default = "default_git_panel_height")]
     pub git_panel_height: f32,
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
 }
 
 impl Default for AppConfig {
@@ -319,6 +539,7 @@ impl Default for AppConfig {
             default_shell: Self::detect_default_shell(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             git_panel_height: DEFAULT_GIT_PANEL_HEIGHT,
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
@@ -364,11 +585,29 @@ impl AppConfig {
         local
     }
 
+    pub fn is_shell_compatible_with_os(shell: &str) -> bool {
+        let trimmed = shell.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if cfg!(target_os = "windows") {
+            !trimmed.starts_with('/')
+        } else {
+            !lower.ends_with(".exe")
+                && lower != "powershell"
+                && lower != "cmd"
+        }
+    }
+
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
         if path.exists() {
             if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(cfg) = Self::from_toml_str(&content) {
+                if let Ok(mut cfg) = Self::from_toml_str(&content) {
+                    if !Self::is_shell_compatible_with_os(&cfg.default_shell) {
+                        cfg.default_shell = Self::detect_default_shell();
+                    }
                     return cfg;
                 }
             }
@@ -391,6 +630,20 @@ impl AppConfig {
     pub fn set_theme(&mut self, theme_id: ThemeId) -> Result<(), ConfigError> {
         self.theme_id = theme_id;
         self.theme = theme_id.palette();
+        self.save()
+    }
+
+    pub fn set_keybinding(
+        &mut self,
+        action: ShortcutAction,
+        binding: Keybinding,
+    ) -> Result<(), ConfigError> {
+        self.keybindings.set(action, binding);
+        self.save()
+    }
+
+    pub fn reset_keybindings_to_default(&mut self) -> Result<(), ConfigError> {
+        self.keybindings = KeybindingsConfig::default();
         self.save()
     }
 
