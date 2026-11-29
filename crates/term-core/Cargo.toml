@@ -1,0 +1,10 @@
+[package]
+name = "term-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+vte.workspace = true
+thiserror.workspace = true
