@@ -1,0 +1,11 @@
+[package]
+name = "project-tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ignore.workspace = true
+notify.workspace = true
+git2.workspace = true
+thiserror.workspace = true
