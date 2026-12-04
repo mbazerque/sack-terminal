@@ -348,6 +348,7 @@ pub enum ShortcutAction {
     ZoomOut,
     ZoomReset,
     OpenSettings,
+    OpenUsage,
 }
 
 impl ShortcutAction {
@@ -364,6 +365,7 @@ impl ShortcutAction {
             Self::ZoomOut,
             Self::ZoomReset,
             Self::OpenSettings,
+            Self::OpenUsage,
         ]
     }
 
@@ -380,6 +382,7 @@ impl ShortcutAction {
             Self::ZoomOut => "Alejar (Zoom Out)",
             Self::ZoomReset => "Restaurar zoom",
             Self::OpenSettings => "Abrir Settings",
+            Self::OpenUsage => "Abrir Usage (Tokens)",
         }
     }
 }
@@ -417,6 +420,9 @@ fn default_kb_zoom_reset() -> Keybinding {
 fn default_kb_open_settings() -> Keybinding {
     Keybinding::new(true, false, false, "Comma")
 }
+fn default_kb_open_usage() -> Keybinding {
+    Keybinding::new(true, true, false, "U")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeybindingsConfig {
@@ -442,6 +448,8 @@ pub struct KeybindingsConfig {
     pub zoom_reset: Keybinding,
     #[serde(default = "default_kb_open_settings")]
     pub open_settings: Keybinding,
+    #[serde(default = "default_kb_open_usage")]
+    pub open_usage: Keybinding,
 }
 
 impl Default for KeybindingsConfig {
@@ -458,6 +466,7 @@ impl Default for KeybindingsConfig {
             zoom_out: default_kb_zoom_out(),
             zoom_reset: default_kb_zoom_reset(),
             open_settings: default_kb_open_settings(),
+            open_usage: default_kb_open_usage(),
         }
     }
 }
@@ -476,6 +485,7 @@ impl KeybindingsConfig {
             ShortcutAction::ZoomOut => &self.zoom_out,
             ShortcutAction::ZoomReset => &self.zoom_reset,
             ShortcutAction::OpenSettings => &self.open_settings,
+            ShortcutAction::OpenUsage => &self.open_usage,
         }
     }
 
@@ -492,6 +502,7 @@ impl KeybindingsConfig {
             ShortcutAction::ZoomOut => self.zoom_out = binding,
             ShortcutAction::ZoomReset => self.zoom_reset = binding,
             ShortcutAction::OpenSettings => self.open_settings = binding,
+            ShortcutAction::OpenUsage => self.open_usage = binding,
         }
     }
 
