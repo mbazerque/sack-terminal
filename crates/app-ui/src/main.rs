@@ -1807,20 +1807,6 @@ impl SackTerminalApp {
             );
 
             let top_row_y = footer_rect.min.y + 16.0;
-            painter.text(
-                Pos2::new(footer_rect.min.x + 12.0, top_row_y),
-                egui::Align2::LEFT_CENTER,
-                "GIT",
-                FontId::new(10.5, FontFamily::Monospace),
-                colors.muted_text,
-            );
-            painter.text(
-                Pos2::new(footer_rect.min.x + 36.0, top_row_y),
-                egui::Align2::LEFT_CENTER,
-                "|",
-                FontId::new(10.5, FontFamily::Monospace),
-                colors.border,
-            );
 
             let branch_color = if !self.git_info.is_repo {
                 colors.muted_text
@@ -1835,10 +1821,10 @@ impl SackTerminalApp {
                 ui,
                 &self.git_info.branch,
                 &branch_font,
-                (footer_rect.width() - 74.0).max(16.0),
+                (footer_rect.width() - 40.0).max(16.0),
             );
             painter.text(
-                Pos2::new(footer_rect.min.x + 46.0, top_row_y),
+                Pos2::new(footer_rect.min.x + 12.0, top_row_y),
                 egui::Align2::LEFT_CENTER,
                 branch_label,
                 branch_font,
