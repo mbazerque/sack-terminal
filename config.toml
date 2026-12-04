@@ -1,35 +1,35 @@
 renderer = "glow"
-theme_id = "nord-slate"
+theme_id = "sack-dark"
 font_family = "JetBrains Mono"
-font_size = 18.0
+font_size = 13.0
 default_shell = "/bin/bash"
-sidebar_width = 179.0
-git_panel_height = 320.0
+sidebar_width = 240.0
+git_panel_height = 120.0
 
 [theme]
-terminal_bg = "#1E222A"
-sidebar_bg = "#181B20"
-border_color = "#282D37"
-text_main = "#D8DEE9"
-text_muted = "#616E85"
-accent_color = "#88C0D0"
+terminal_bg = "#111315"
+sidebar_bg = "#0D0F10"
+border_color = "#1F2326"
+text_main = "#E2E8F0"
+text_muted = "#64748B"
+accent_color = "#10B981"
 ansi_colors = [
-    "#2E3440",
-    "#BF616A",
-    "#A3BE8C",
-    "#EBCB8B",
-    "#81A1C1",
-    "#B48EAD",
-    "#88C0D0",
-    "#E5E9F0",
-    "#4C566A",
-    "#D08770",
-    "#8FBCBB",
-    "#ECEFF4",
-    "#5E81AC",
-    "#B48EAD",
-    "#88C0D0",
-    "#ECEFF4",
+    "#1E2227",
+    "#EF4444",
+    "#10B981",
+    "#F59E0B",
+    "#3B82F6",
+    "#A855F7",
+    "#06B6D4",
+    "#CBD5E1",
+    "#64748B",
+    "#F87171",
+    "#34D399",
+    "#FBBF24",
+    "#60A5FA",
+    "#C084FC",
+    "#22D3EE",
+    "#F8FAFC",
 ]
 
 [keybindings.new_tab]
@@ -97,3 +97,9 @@ ctrl = true
 shift = false
 alt = false
 key = "Comma"
+
+[keybindings.open_usage]
+ctrl = true
+shift = true
+alt = false
+key = "U"
