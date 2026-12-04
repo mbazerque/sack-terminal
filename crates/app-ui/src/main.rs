@@ -3815,6 +3815,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("sack-terminal")
             .with_title("Sack Terminal")
             .with_decorations(false)
             .with_transparent(false)
