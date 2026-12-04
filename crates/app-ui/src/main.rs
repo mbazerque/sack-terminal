@@ -18,6 +18,9 @@ use project_tree::{
 };
 use term_core::{Cell, Color, GridPos, SessionId, TerminalSession};
 
+mod usage;
+use usage::{render_usage_tab, SessionUsageRow, UsageTracker, UsageUiAction};
+
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
@@ -422,11 +425,18 @@ impl PaneNode {
     }
 }
 
+enum TabKind {
+    Terminal {
+        root_pane: PaneNode,
+        focused_pane_id: PaneId,
+    },
+    Usage,
+}
+
 struct TabEntry {
     num: u64,
     custom_title: Option<String>,
-    root_pane: PaneNode,
-    focused_pane_id: PaneId,
+    kind: TabKind,
 }
 
 impl TabEntry {
@@ -435,23 +445,42 @@ impl TabEntry {
         Self {
             num,
             custom_title: None,
-            root_pane: PaneNode::Leaf(initial_pane),
-            focused_pane_id,
+            kind: TabKind::Terminal {
+                root_pane: PaneNode::Leaf(initial_pane),
+                focused_pane_id,
+            },
         }
     }
 
+    fn new_usage(num: u64) -> Self {
+        Self {
+            num,
+            custom_title: None,
+            kind: TabKind::Usage,
+        }
+    }
+
+    fn is_usage(&self) -> bool {
+        matches!(self.kind, TabKind::Usage)
+    }
+
     fn pane_count(&self) -> usize {
-        self.root_pane.leaf_count()
+        match &self.kind {
+            TabKind::Terminal { root_pane, .. } => root_pane.leaf_count(),
+            TabKind::Usage => 0,
+        }
     }
 
     fn display_title(&self) -> String {
+        if self.is_usage() {
+            return String::from("Usage");
+        }
         if let Some(ref custom) = self.custom_title {
             return custom.clone();
         }
         let count = self.pane_count();
         let focused_agent = self
-            .root_pane
-            .find_pane(self.focused_pane_id)
+            .focused_pane()
             .and_then(|p| p.detected_agent.clone());
 
         let base = if let Some(ref agent) = focused_agent {
@@ -467,16 +496,70 @@ impl TabEntry {
         }
     }
 
+    fn focused_pane(&self) -> Option<&TerminalPane> {
+        match &self.kind {
+            TabKind::Terminal {
+                root_pane,
+                focused_pane_id,
+            } => root_pane.find_pane(*focused_pane_id),
+            TabKind::Usage => None,
+        }
+    }
+
     fn focused_pane_mut(&mut self) -> Option<&mut TerminalPane> {
-        self.root_pane.find_pane_mut(self.focused_pane_id)
+        match &mut self.kind {
+            TabKind::Terminal {
+                root_pane,
+                focused_pane_id,
+            } => root_pane.find_pane_mut(*focused_pane_id),
+            TabKind::Usage => None,
+        }
+    }
+
+    fn focused_pane_id(&self) -> Option<PaneId> {
+        match &self.kind {
+            TabKind::Terminal {
+                focused_pane_id, ..
+            } => Some(*focused_pane_id),
+            TabKind::Usage => None,
+        }
+    }
+
+    fn set_focused_pane_id(&mut self, pane_id: PaneId) {
+        if let TabKind::Terminal {
+            focused_pane_id, ..
+        } = &mut self.kind
+        {
+            *focused_pane_id = pane_id;
+        }
+    }
+
+    fn all_pane_ids(&self) -> Vec<PaneId> {
+        match &self.kind {
+            TabKind::Terminal { root_pane, .. } => root_pane.all_pane_ids(),
+            TabKind::Usage => Vec::new(),
+        }
+    }
+
+    fn for_each_pane_mut(&mut self, f: &mut impl FnMut(&mut TerminalPane)) {
+        if let TabKind::Terminal { root_pane, .. } = &mut self.kind {
+            root_pane.for_each_pane_mut(f);
+        }
     }
 
     fn cycle_focused_pane(&mut self, next: bool) {
-        let ids = self.root_pane.all_pane_ids();
+        let TabKind::Terminal {
+            root_pane,
+            focused_pane_id,
+        } = &mut self.kind
+        else {
+            return;
+        };
+        let ids = root_pane.all_pane_ids();
         if ids.is_empty() {
             return;
         }
-        if let Some(idx) = ids.iter().position(|id| *id == self.focused_pane_id) {
+        if let Some(idx) = ids.iter().position(|id| *id == *focused_pane_id) {
             let new_idx = if next {
                 (idx + 1) % ids.len()
             } else if idx == 0 {
@@ -485,28 +568,35 @@ impl TabEntry {
                 idx - 1
             };
             if let Some(&new_id) = ids.get(new_idx) {
-                self.focused_pane_id = new_id;
+                *focused_pane_id = new_id;
             }
         } else if let Some(&first) = ids.first() {
-            self.focused_pane_id = first;
+            *focused_pane_id = first;
         }
     }
 
     fn close_all_sessions(&mut self) {
-        self.root_pane.for_each_pane_mut(&mut |p| {
+        self.for_each_pane_mut(&mut |p| {
             p.close();
         });
     }
 
     fn close_pane(&mut self, target_id: PaneId) -> bool {
-        if self.pane_count() <= 1 {
+        let TabKind::Terminal {
+            root_pane,
+            focused_pane_id,
+        } = &mut self.kind
+        else {
+            return false;
+        };
+        if root_pane.leaf_count() <= 1 {
             return false;
         }
-        if let Some(mut pane) = self.root_pane.remove_pane(target_id) {
+        if let Some(mut pane) = root_pane.remove_pane(target_id) {
             pane.close();
-            if self.focused_pane_id == target_id {
-                if let Some(first_id) = self.root_pane.first_pane_id() {
-                    self.focused_pane_id = first_id;
+            if *focused_pane_id == target_id {
+                if let Some(first_id) = root_pane.first_pane_id() {
+                    *focused_pane_id = first_id;
                 }
             }
             true
@@ -516,8 +606,11 @@ impl TabEntry {
     }
 
     fn has_active_agent(&self) -> bool {
-        for id in self.root_pane.all_pane_ids() {
-            if let Some(pane) = self.root_pane.find_pane(id) {
+        let TabKind::Terminal { root_pane, .. } = &self.kind else {
+            return false;
+        };
+        for id in root_pane.all_pane_ids() {
+            if let Some(pane) = root_pane.find_pane(id) {
                 if pane.detected_agent.is_some() {
                     return true;
                 }
@@ -527,8 +620,11 @@ impl TabEntry {
     }
 
     fn any_alive(&self) -> bool {
-        for id in self.root_pane.all_pane_ids() {
-            if let Some(pane) = self.root_pane.find_pane(id) {
+        let TabKind::Terminal { root_pane, .. } = &self.kind else {
+            return true;
+        };
+        for id in root_pane.all_pane_ids() {
+            if let Some(pane) = root_pane.find_pane(id) {
                 if pane.last_alive {
                     return true;
                 }
@@ -560,6 +656,7 @@ pub struct SackTerminalApp {
     settings_section: SettingsSection,
     listening_shortcut: Option<ShortcutAction>,
     shortcut_notice: Option<String>,
+    usage_tracker: UsageTracker,
     next_session_num: u64,
     last_canvas_size: (u16, u16),
     last_error: Option<String>,
@@ -605,6 +702,7 @@ impl SackTerminalApp {
             settings_section: SettingsSection::Theme,
             listening_shortcut: None,
             shortcut_notice: None,
+            usage_tracker: UsageTracker::new(),
             next_session_num: 1,
             last_canvas_size: initial_size,
             last_error: None,
@@ -690,12 +788,32 @@ impl SackTerminalApp {
         Ok(())
     }
 
+    fn open_or_focus_usage_tab(&mut self, ctx: &Context) {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| t.is_usage()) {
+            self.active_tab = existing_idx;
+            ctx.request_repaint();
+            return;
+        }
+        let num = self.next_session_num;
+        self.next_session_num += 1;
+        self.tabs.push(TabEntry::new_usage(num));
+        self.active_tab = self.tabs.len().saturating_sub(1);
+        ctx.request_repaint();
+    }
+
     fn split_active_pane(&mut self, ctx: &Context, direction: SplitDirection) -> Result<()> {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return Ok(());
         };
+        let TabKind::Terminal {
+            root_pane,
+            focused_pane_id,
+        } = &mut tab.kind
+        else {
+            return Ok(());
+        };
 
-        let target_id = tab.focused_pane_id;
+        let target_id = *focused_pane_id;
         let new_pane_id = PaneId(self.next_session_num);
         self.next_session_num += 1;
 
@@ -704,8 +822,7 @@ impl SackTerminalApp {
             repaint_ctx.request_repaint();
         });
 
-        let (base_rows, base_cols) = tab
-            .root_pane
+        let (base_rows, base_cols) = root_pane
             .find_pane(target_id)
             .map(|p| p.applied_pty_size)
             .unwrap_or(self.last_canvas_size);
@@ -724,8 +841,8 @@ impl SackTerminalApp {
 
         let new_pane = TerminalPane::new(new_pane_id, session, rows, cols);
         let mut pane_opt = Some(new_pane);
-        if tab.root_pane.split_at(target_id, direction, &mut pane_opt) {
-            tab.focused_pane_id = new_pane_id;
+        if root_pane.split_at(target_id, direction, &mut pane_opt) {
+            *focused_pane_id = new_pane_id;
         }
         ctx.request_repaint();
         Ok(())
@@ -734,6 +851,9 @@ impl SackTerminalApp {
     fn close_tab(&mut self, ctx: &Context, index: usize) {
         if index < self.tabs.len() {
             let mut tab = self.tabs.remove(index);
+            for pane_id in tab.all_pane_ids() {
+                self.usage_tracker.on_pane_closed(pane_id);
+            }
             tab.close_all_sessions();
             self.editing_tab = None;
             if self.tabs.is_empty() {
@@ -752,12 +872,62 @@ impl SackTerminalApp {
     fn close_pane_or_tab(&mut self, ctx: &Context, tab_idx: usize, pane_id: PaneId) {
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             if tab.pane_count() > 1 {
+                self.usage_tracker.on_pane_closed(pane_id);
                 let _ = tab.close_pane(pane_id);
                 ctx.request_repaint();
                 return;
             }
         }
         self.close_tab(ctx, tab_idx);
+    }
+
+    fn send_refresh_usage_to_agy(&mut self, ctx: &Context) {
+        let mut target_label: Option<String> = None;
+        let mut write_err: Option<String> = None;
+        for tab in &mut self.tabs {
+            let tab_num = tab.num;
+            let mut sent = false;
+            tab.for_each_pane_mut(&mut |pane| {
+                if sent || !pane.last_alive {
+                    return;
+                }
+                let is_agy = pane
+                    .detected_agent
+                    .as_deref()
+                    .map(|a| {
+                        let lower = a.to_ascii_lowercase();
+                        lower.contains("agy") || lower.contains("antigravity")
+                    })
+                    .unwrap_or(false);
+                if is_agy {
+                    if let Err(err) = pane.session.write_bytes(b"/usage\r") {
+                        write_err = Some(err.to_string());
+                    } else {
+                        let name = pane
+                            .detected_agent
+                            .clone()
+                            .unwrap_or_else(|| String::from("agy"));
+                        target_label = Some(format!("{name} {tab_num}"));
+                        sent = true;
+                    }
+                }
+            });
+            if sent {
+                break;
+            }
+        }
+
+        if let Some(err) = write_err {
+            self.last_error = Some(err);
+        }
+        if let Some(label) = target_label {
+            self.usage_tracker
+                .set_notice(format!("Enviado /usage a {label}…"));
+        } else {
+            self.usage_tracker
+                .set_notice(String::from("No hay ninguna sesión activa con agy"));
+        }
+        ctx.request_repaint();
     }
 
     fn send_path_to_active_terminal(&mut self, ctx: &Context, rel_path: &str) {
@@ -772,6 +942,7 @@ impl SackTerminalApp {
             if let Some(pane) = tab.focused_pane_mut() {
                 pane.scroll_offset = 0;
                 pane.session.scroll_to_bottom();
+                self.usage_tracker.record_pasted_text(pane.id, &formatted);
                 if let Err(err) = pane.session.paste_text(&formatted) {
                     self.last_error = Some(err.to_string());
                 }
@@ -1151,6 +1322,7 @@ impl SackTerminalApp {
         let kb_cfg = self.config.keybindings.clone();
 
         let mut open_settings_requested = false;
+        let mut open_usage_requested = false;
         let mut spawn_requested = false;
         let mut split_vert_requested = false;
         let mut split_horiz_requested = false;
@@ -1172,13 +1344,18 @@ impl SackTerminalApp {
         let has_active_selection = self
             .tabs
             .get(self.active_tab)
-            .and_then(|t| t.root_pane.find_pane(t.focused_pane_id))
+            .and_then(|t| t.focused_pane())
             .and_then(|p| p.selection)
             .is_some();
 
         ctx.input_mut(|input| {
             if Self::consume_configured_keybinding(input, &kb_cfg.open_settings, false) {
                 open_settings_requested = true;
+                return;
+            }
+
+            if Self::consume_configured_keybinding(input, &kb_cfg.open_usage, false) {
+                open_usage_requested = true;
                 return;
             }
 
@@ -1410,6 +1587,11 @@ impl SackTerminalApp {
             return;
         }
 
+        if open_usage_requested {
+            self.open_or_focus_usage_tab(ctx);
+            return;
+        }
+
         if copy_selection_requested {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 if let Some(pane) = tab.focused_pane_mut() {
@@ -1469,9 +1651,12 @@ impl SackTerminalApp {
 
         if close_pane_requested {
             if let Some(tab) = self.tabs.get(self.active_tab) {
-                let pane_id = tab.focused_pane_id;
                 let tab_idx = self.active_tab;
-                self.close_pane_or_tab(ctx, tab_idx, pane_id);
+                if let Some(pane_id) = tab.focused_pane_id() {
+                    self.close_pane_or_tab(ctx, tab_idx, pane_id);
+                } else {
+                    self.close_tab(ctx, tab_idx);
+                }
             }
             ctx.request_repaint();
             return;
@@ -1535,6 +1720,7 @@ impl SackTerminalApp {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 if let Some(pane) = tab.focused_pane_mut() {
                     pane.scroll_offset = 0;
+                    self.usage_tracker.record_pasted_text(pane.id, &combined);
                     if let Err(err) = pane.session.paste_text(&combined) {
                         self.last_error = Some(err.to_string());
                     }
@@ -1547,6 +1733,8 @@ impl SackTerminalApp {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 if let Some(pane) = tab.focused_pane_mut() {
                     pane.scroll_offset = 0;
+                    self.usage_tracker
+                        .record_input_bytes(pane.id, &outgoing_bytes);
                     if let Err(err) = pane.session.write_bytes(&outgoing_bytes) {
                         self.last_error = Some(err.to_string());
                     }
@@ -2088,8 +2276,10 @@ impl SackTerminalApp {
 
         let now = Instant::now();
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            tab.root_pane.for_each_pane_mut(&mut |pane| {
-                let _ = pane.session.take_dirty();
+            let tracker = &mut self.usage_tracker;
+            tab.for_each_pane_mut(&mut |pane| {
+                let dirty = pane.session.take_dirty();
+                tracker.sample_pane_grid(pane.id, pane.session.grid(), dirty, now);
                 pane.detected_agent = pane.session.active_agent();
                 if now.duration_since(pane.last_alive_check) >= ALIVE_POLL_INTERVAL {
                     pane.last_alive_check = now;
@@ -2127,7 +2317,7 @@ impl SackTerminalApp {
 
             if close_resp.clicked() {
                 tab_to_close = Some(idx);
-            } else if tab_resp.double_clicked() {
+            } else if tab_resp.double_clicked() && !tab.is_usage() {
                 tab_to_activate = Some(idx);
                 let current_name = tab
                     .custom_title
@@ -2150,7 +2340,13 @@ impl SackTerminalApp {
             }
 
             let has_active_agent = tab.has_active_agent();
-            let dot_color = if !tab.any_alive() {
+            let dot_color = if tab.is_usage() {
+                if is_active {
+                    colors.accent
+                } else {
+                    colors.muted_text
+                }
+            } else if !tab.any_alive() {
                 colors.ignored_text
             } else if has_active_agent {
                 colors.accent
@@ -2242,6 +2438,8 @@ impl SackTerminalApp {
 
             x_cursor = tab_rect.max.x;
         }
+
+        self.usage_tracker.tick(now);
 
         if cancel_edit {
             self.editing_tab = None;
@@ -2587,6 +2785,91 @@ impl SackTerminalApp {
             return;
         }
 
+        let is_usage_active = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.is_usage())
+            .unwrap_or(false);
+
+        if is_usage_active {
+            let now = Instant::now();
+            let mut rows: Vec<SessionUsageRow> = Vec::new();
+            let mut has_active_agy = false;
+            for (tab_idx, tab) in self.tabs.iter().enumerate() {
+                if let TabKind::Terminal { root_pane, .. } = &tab.kind {
+                    let pane_ids = root_pane.all_pane_ids();
+                    let total_splits = pane_ids.len();
+                    for (split_idx, pane_id) in pane_ids.into_iter().enumerate() {
+                        if let Some(pane) = root_pane.find_pane(pane_id) {
+                            if pane.last_alive {
+                                if let Some(ref ag) = pane.detected_agent {
+                                    let lower = ag.to_ascii_lowercase();
+                                    if lower.contains("agy") || lower.contains("antigravity") {
+                                        has_active_agy = true;
+                                    }
+                                }
+                            }
+                            let base_name = if let Some(ref custom) = tab.custom_title {
+                                custom.clone()
+                            } else if let Some(ref agent) = pane.detected_agent {
+                                format!("{agent} {}", tab.num)
+                            } else {
+                                format!("Terminal {}", tab.num)
+                            };
+                            let label = if total_splits > 1 {
+                                format!("{base_name} [split {}/{total_splits}]", split_idx + 1)
+                            } else {
+                                base_name
+                            };
+                            let (last_iter_tokens, iter_active) =
+                                self.usage_tracker.pane_last_iter_tokens(pane_id);
+                            rows.push(SessionUsageRow {
+                                tab_index: tab_idx,
+                                pane_id,
+                                label,
+                                is_agent: pane.detected_agent.is_some(),
+                                is_alive: pane.last_alive,
+                                last_iter_tokens,
+                                iter_active,
+                                total_tokens: self.usage_tracker.pane_tokens(pane_id),
+                                burn_rate_per_min: self.usage_tracker.pane_burn_rate(pane_id, now),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let action = render_usage_tab(
+                ui,
+                canvas_rect,
+                colors,
+                &self.usage_tracker,
+                &rows,
+                has_active_agy,
+            );
+            match action {
+                UsageUiAction::None => {}
+                UsageUiAction::RefreshAgyUsage => {
+                    self.send_refresh_usage_to_agy(ctx);
+                }
+                UsageUiAction::ResetSession => {
+                    self.usage_tracker.reset_session();
+                    ctx.request_repaint();
+                }
+                UsageUiAction::FocusSession { tab_index, pane_id } => {
+                    if tab_index < self.tabs.len() {
+                        self.active_tab = tab_index;
+                        if let Some(tab) = self.tabs.get_mut(tab_index) {
+                            tab.set_focused_pane_id(pane_id);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+            return;
+        }
+
         let font_size = AppConfig::clamp_font_size(self.config.font_size);
         let font_id = FontId::new(font_size, FontFamily::Monospace);
 
@@ -2602,15 +2885,20 @@ impl SackTerminalApp {
         let Some(active_tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
+        let TabKind::Terminal {
+            root_pane,
+            focused_pane_id,
+        } = &mut active_tab.kind
+        else {
+            return;
+        };
 
         let mut pane_rects = Vec::new();
-        active_tab.root_pane.compute_layout(canvas_rect, &mut pane_rects);
-        active_tab
-            .root_pane
-            .draw_dividers(canvas_rect, ui.painter(), colors.border);
+        root_pane.compute_layout(canvas_rect, &mut pane_rects);
+        root_pane.draw_dividers(canvas_rect, ui.painter(), colors.border);
 
-        let is_multi_pane = active_tab.pane_count() > 1;
-        let focused_id = active_tab.focused_pane_id;
+        let is_multi_pane = root_pane.leaf_count() > 1;
+        let focused_id = *focused_pane_id;
 
         let mut close_pane_requested: Option<PaneId> = None;
         let mut set_focused_pane: Option<PaneId> = None;
@@ -2618,7 +2906,7 @@ impl SackTerminalApp {
 
         for (pane_id, p_rect) in pane_rects {
             let is_focused = pane_id == focused_id;
-            if let Some(pane) = active_tab.root_pane.find_pane_mut(pane_id) {
+            if let Some(pane) = root_pane.find_pane_mut(pane_id) {
                 ui.with_clip_rect(p_rect, |pane_ui| {
                     Self::render_single_pane(
                         pane_ui,
@@ -2651,7 +2939,7 @@ impl SackTerminalApp {
             self.close_pane_or_tab(ctx, self.active_tab, closed_pane_id);
         } else if let Some(new_focus) = set_focused_pane {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                tab.focused_pane_id = new_focus;
+                tab.set_focused_pane_id(new_focus);
                 ctx.request_repaint();
             }
         }
