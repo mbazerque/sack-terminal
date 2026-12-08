@@ -1,0 +1,39 @@
+# Build & profiling artifacts
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local logs & crash dumps
+*.log
+logs/
+*.dmp
+
+# Personal / test config overrides (keep root base config.toml clean)
+crates/**/config.toml
+config.local.toml
+*.local.toml
+
+# AI agents & assistant context
+AGENTS.md
+CLAUDE.md
+.gemini/
+.claude/
+.cursor/
+.windsurf/
+.opencode/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

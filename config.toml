@@ -1,0 +1,105 @@
+renderer = "glow"
+theme_id = "nord-slate"
+font_family = "JetBrains Mono"
+font_size = 18.0
+default_shell = "/bin/bash"
+sidebar_width = 170.0
+git_panel_height = 320.0
+
+[theme]
+terminal_bg = "#1E222A"
+sidebar_bg = "#181B20"
+border_color = "#282D37"
+text_main = "#D8DEE9"
+text_muted = "#616E85"
+accent_color = "#88C0D0"
+ansi_colors = [
+    "#2E3440",
+    "#BF616A",
+    "#A3BE8C",
+    "#EBCB8B",
+    "#81A1C1",
+    "#B48EAD",
+    "#88C0D0",
+    "#E5E9F0",
+    "#4C566A",
+    "#D08770",
+    "#8FBCBB",
+    "#ECEFF4",
+    "#5E81AC",
+    "#B48EAD",
+    "#88C0D0",
+    "#ECEFF4",
+]
+
+[keybindings.new_tab]
+ctrl = true
+shift = false
+alt = false
+key = "T"
+
+[keybindings.close_tab]
+ctrl = true
+shift = false
+alt = false
+key = "W"
+
+[keybindings.split_vertical]
+ctrl = true
+shift = true
+alt = false
+key = "D"
+
+[keybindings.split_horizontal]
+ctrl = true
+shift = true
+alt = false
+key = "E"
+
+[keybindings.close_pane]
+ctrl = true
+shift = true
+alt = false
+key = "W"
+
+[keybindings.copy]
+ctrl = true
+shift = true
+alt = false
+key = "C"
+
+[keybindings.paste]
+ctrl = true
+shift = false
+alt = false
+key = "V"
+
+[keybindings.zoom_in]
+ctrl = true
+shift = false
+alt = false
+key = "Equals"
+
+[keybindings.zoom_out]
+ctrl = true
+shift = false
+alt = false
+key = "Minus"
+
+[keybindings.zoom_reset]
+ctrl = true
+shift = false
+alt = false
+key = "0"
+
+[keybindings.open_settings]
+ctrl = true
+shift = false
+alt = false
+key = "Comma"
+
+[keybindings.open_usage]
+ctrl = true
+shift = true
+alt = false
+key = "U"

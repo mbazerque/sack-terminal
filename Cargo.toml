@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/term-core",
+    "crates/project-tree",
+    "crates/app-config",
+    "crates/app-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts", "wayland", "x11"] }
+egui = "0.31"
+portable-pty = "0.8"
+vte = "0.13"
+ignore = "0.4"
+notify = "7.0"
+git2 = { version = "0.20", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+thiserror = "2.0"
+anyhow = "1.0"
+
+term-core = { path = "crates/term-core" }
+project-tree = { path = "crates/project-tree" }
+app-config = { path = "crates/app-config" }
