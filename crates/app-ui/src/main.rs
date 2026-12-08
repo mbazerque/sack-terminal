@@ -516,14 +516,23 @@ impl TabEntry {
         if self.is_usage() {
             return String::from("Usage");
         }
-        let focused_agent = self
-            .focused_pane()
+        let primary_agent = self
+            .primary_pane()
             .and_then(|p| p.detected_agent.clone());
 
-        if let Some(ref agent) = focused_agent {
+        if let Some(ref agent) = primary_agent {
             format!("{agent} {}", self.num)
         } else {
             format!("Terminal {}", self.num)
+        }
+    }
+
+    fn primary_pane(&self) -> Option<&TerminalPane> {
+        match &self.kind {
+            TabKind::Terminal { root_pane, .. } => root_pane
+                .first_pane_id()
+                .and_then(|id| root_pane.find_pane(id)),
+            TabKind::Usage => None,
         }
     }
 
@@ -1997,7 +2006,7 @@ impl SackTerminalApp {
             return;
         }
 
-        if close_pane_requested {
+        if close_pane_requested || close_tab_requested {
             if let Some(tab) = self.tabs.get(self.active_tab) {
                 let tab_idx = self.active_tab;
                 if let Some(pane_id) = tab.focused_pane_id() {
@@ -2005,15 +2014,6 @@ impl SackTerminalApp {
                 } else {
                     self.close_tab(ctx, tab_idx);
                 }
-            }
-            ctx.request_repaint();
-            return;
-        }
-
-        if close_tab_requested {
-            if !self.tabs.is_empty() {
-                let idx = self.active_tab;
-                self.close_tab(ctx, idx);
             }
             ctx.request_repaint();
             return;
