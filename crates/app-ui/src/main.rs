@@ -2747,6 +2747,9 @@ impl SackTerminalApp {
         let mut cancel_edit = false;
         let mut toggle_titlebar_menu = false;
         let toggle_sidebar = toggle_resp.clicked();
+        if toggle_sidebar || toggle_resp.has_focus() {
+            toggle_resp.surrender_focus();
+        }
         let mut active_tab_span: Option<(f32, f32)> = None;
 
         let tab_top_pad = 5.0;
@@ -2806,10 +2809,17 @@ impl SackTerminalApp {
 
             let tab_id = ui.make_persistent_id(("tab_select", tab.num));
             let tab_resp = ui.interact(tab_body_rect, tab_id, Sense::click());
+            if tab_resp.clicked() || tab_resp.secondary_clicked() || tab_resp.has_focus() {
+                tab_resp.surrender_focus();
+            }
 
             let close_resp = if show_close_btn {
                 let close_id = ui.make_persistent_id(("tab_close", tab.num));
-                Some(ui.interact(close_btn_rect, close_id, Sense::click()))
+                let resp = ui.interact(close_btn_rect, close_id, Sense::click());
+                if resp.clicked() || resp.secondary_clicked() || resp.has_focus() {
+                    resp.surrender_focus();
+                }
+                Some(resp)
             } else {
                 None
             };
@@ -3004,6 +3014,9 @@ impl SackTerminalApp {
         );
         let plus_id = ui.make_persistent_id("tab_new_plus_btn");
         let plus_resp = ui.interact(plus_rect, plus_id, Sense::click());
+        if plus_resp.clicked() || plus_resp.has_focus() {
+            plus_resp.surrender_focus();
+        }
         let plus_painter = ui.painter_at(plus_rect);
 
         if plus_resp.hovered() {
@@ -3071,6 +3084,9 @@ impl SackTerminalApp {
         if settings_resp.clicked() && !self.settings_open && !self.about_open {
             toggle_titlebar_menu = true;
         }
+        if settings_resp.clicked() || settings_resp.has_focus() {
+            settings_resp.surrender_focus();
+        }
 
         // 5. Botones custom minimalistas de ventana (— minimizar, □ maximizar/restaurar, × cerrar)
         let min_rect = Rect::from_min_size(
@@ -3122,6 +3138,9 @@ impl SackTerminalApp {
         if min_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+        if min_resp.clicked() || min_resp.has_focus() {
+            min_resp.surrender_focus();
+        }
 
         // Botón Maximizar / Restaurar (□)
         if max_resp.hovered() {
@@ -3159,6 +3178,9 @@ impl SackTerminalApp {
         if max_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
         }
+        if max_resp.clicked() || max_resp.has_focus() {
+            max_resp.surrender_focus();
+        }
 
         // Botón Cerrar (×) con hover rojo suave
         if close_win_resp.hovered() {
@@ -3193,6 +3215,9 @@ impl SackTerminalApp {
         );
         if close_win_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if close_win_resp.clicked() || close_win_resp.has_focus() {
+            close_win_resp.surrender_focus();
         }
 
         // Borde inferior fino de la titlebar (interrumpido debajo de la pestaña activa para que se funda con el canvas)
@@ -4613,6 +4638,13 @@ impl SackTerminalApp {
 
         let primary_pressed_here = content_resp.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        if primary_pressed_here || content_resp.secondary_clicked() {
+            ctx.memory_mut(|mem| {
+                if let Some(focused) = mem.focused() {
+                    mem.surrender_focus(focused);
+                }
+            });
+        }
         if primary_pressed_here {
             *set_focused_pane = Some(pane.id);
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
