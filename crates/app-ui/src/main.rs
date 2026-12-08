@@ -26,6 +26,8 @@ const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 const ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const REPO_URL: &str = "https://github.com/mbazerque/sack-terminal";
+const REPO_DISPLAY: &str = "github.com/mbazerque/sack-terminal";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiColors {
@@ -682,6 +684,19 @@ struct TabContextMenu {
     just_opened: bool,
 }
 
+struct TitlebarMenu {
+    anchor_rect: Rect,
+    just_opened: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TitlebarMenuAction {
+    NewTab,
+    OpenUsage,
+    OpenSettings,
+    About,
+}
+
 #[derive(Clone, Copy)]
 enum TabContextAction {
     SplitRight,
@@ -710,8 +725,10 @@ pub struct SackTerminalApp {
     active_tab: usize,
     editing_tab: Option<(usize, String, bool)>,
     tab_context_menu: Option<TabContextMenu>,
+    titlebar_menu: Option<TitlebarMenu>,
     sidebar_open: bool,
     settings_open: bool,
+    about_open: bool,
     settings_section: SettingsSection,
     listening_shortcut: Option<ShortcutAction>,
     shortcut_notice: Option<String>,
@@ -758,8 +775,10 @@ impl SackTerminalApp {
             active_tab: 0,
             editing_tab: None,
             tab_context_menu: None,
+            titlebar_menu: None,
             sidebar_open: true,
             settings_open: false,
+            about_open: false,
             settings_section: SettingsSection::Theme,
             listening_shortcut: None,
             shortcut_notice: None,
@@ -1440,6 +1459,26 @@ impl SackTerminalApp {
             return;
         }
 
+        if self.titlebar_menu.is_some() {
+            let esc_pressed =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if esc_pressed {
+                self.titlebar_menu = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        if self.about_open {
+            let esc_pressed =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if esc_pressed {
+                self.about_open = false;
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         if self.settings_open {
             if let Some(target_action) = self.listening_shortcut {
                 let mut captured: Option<Keybinding> = None;
@@ -1804,6 +1843,8 @@ impl SackTerminalApp {
         });
 
         if open_settings_requested {
+            self.titlebar_menu = None;
+            self.about_open = false;
             self.settings_open = true;
             self.listening_shortcut = None;
             self.shortcut_notice = None;
@@ -2555,7 +2596,7 @@ impl SackTerminalApp {
         let mut tab_to_start_edit: Option<(usize, String)> = None;
         let mut commit_edit: Option<(usize, String)> = None;
         let mut cancel_edit = false;
-        let mut toggle_settings = false;
+        let mut toggle_titlebar_menu = false;
         let toggle_sidebar = toggle_resp.clicked();
         let mut active_tab_span: Option<(f32, f32)> = None;
 
@@ -2849,7 +2890,6 @@ impl SackTerminalApp {
             }
         }
 
-        // 4. Botón discreto de Settings (⚙)
         let settings_rect = Rect::from_min_size(
             Pos2::new(settings_start_x, rect.min.y),
             Vec2::new(settings_btn_w, h),
@@ -2859,7 +2899,8 @@ impl SackTerminalApp {
             ui.make_persistent_id("titlebar_settings_btn"),
             Sense::click(),
         );
-        if settings_resp.hovered() || self.settings_open {
+        let menu_or_settings_active = self.titlebar_menu.is_some() || self.settings_open;
+        if settings_resp.hovered() || menu_or_settings_active {
             painter.rect_filled(settings_rect, 0.0, colors.row_hover_bg);
         }
         if settings_resp.hovered() {
@@ -2870,7 +2911,7 @@ impl SackTerminalApp {
             egui::Align2::CENTER_CENTER,
             "⚙",
             FontId::new(13.5, FontFamily::Monospace),
-            if self.settings_open {
+            if menu_or_settings_active {
                 colors.accent
             } else if settings_resp.hovered() {
                 colors.header_text
@@ -2878,8 +2919,8 @@ impl SackTerminalApp {
                 colors.muted_text
             },
         );
-        if settings_resp.clicked() {
-            toggle_settings = true;
+        if settings_resp.clicked() && !self.settings_open && !self.about_open {
+            toggle_titlebar_menu = true;
         }
 
         // 5. Botones custom minimalistas de ventana (— minimizar, □ maximizar/restaurar, × cerrar)
@@ -3033,11 +3074,17 @@ impl SackTerminalApp {
             self.sidebar_open = !self.sidebar_open;
             ctx.request_repaint();
         }
-        if toggle_settings {
-            self.settings_open = !self.settings_open;
-            self.tab_context_menu = None;
-            self.listening_shortcut = None;
-            self.shortcut_notice = None;
+        if toggle_titlebar_menu {
+            if self.titlebar_menu.is_some() {
+                self.titlebar_menu = None;
+            } else {
+                self.editing_tab = None;
+                self.tab_context_menu = None;
+                self.titlebar_menu = Some(TitlebarMenu {
+                    anchor_rect: settings_rect,
+                    just_opened: true,
+                });
+            }
             ctx.request_repaint();
         }
         if plus_resp.clicked() {
@@ -3049,6 +3096,7 @@ impl SackTerminalApp {
 
         if let Some((idx, pos)) = tab_to_open_menu {
             self.editing_tab = None;
+            self.titlebar_menu = None;
             self.tab_context_menu = Some(TabContextMenu {
                 tab_idx: idx,
                 pos,
@@ -3455,6 +3503,222 @@ impl SackTerminalApp {
             });
             if clicked_outside {
                 self.tab_context_menu = None;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn render_titlebar_menu(&mut self, ctx: &Context, bounds: Rect, colors: &UiColors) {
+        let Some(menu_state) = self.titlebar_menu.as_mut() else {
+            return;
+        };
+        let anchor_rect = menu_state.anchor_rect;
+        let just_opened = menu_state.just_opened;
+        menu_state.just_opened = false;
+
+        let new_tab_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::NewTab)
+            .display_label();
+        let open_usage_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::OpenUsage)
+            .display_label();
+        let open_settings_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::OpenSettings)
+            .display_label();
+
+        struct MenuRow<'a> {
+            label: &'a str,
+            shortcut: Option<&'a str>,
+            action: TitlebarMenuAction,
+        }
+
+        let sections: Vec<Vec<MenuRow<'_>>> = vec![
+            vec![MenuRow {
+                label: "New Tab",
+                shortcut: Some(&new_tab_kb),
+                action: TitlebarMenuAction::NewTab,
+            }],
+            vec![MenuRow {
+                label: "Agent Usage & Quota",
+                shortcut: Some(&open_usage_kb),
+                action: TitlebarMenuAction::OpenUsage,
+            }],
+            vec![
+                MenuRow {
+                    label: "Settings...",
+                    shortcut: Some(&open_settings_kb),
+                    action: TitlebarMenuAction::OpenSettings,
+                },
+                MenuRow {
+                    label: "About Sack Terminal",
+                    shortcut: None,
+                    action: TitlebarMenuAction::About,
+                },
+            ],
+        ];
+
+        let menu_w = 276.0_f32;
+        let pad_x = 6.0_f32;
+        let pad_y = 6.0_f32;
+        let row_h = 26.0_f32;
+        let divider_h = 9.0_f32;
+
+        let total_rows: usize = sections.iter().map(Vec::len).sum();
+        let divider_count = sections.len().saturating_sub(1);
+        let menu_h =
+            pad_y * 2.0 + (total_rows as f32) * row_h + (divider_count as f32) * divider_h;
+
+        let raw_pos = Pos2::new(anchor_rect.max.x - menu_w, anchor_rect.max.y + 4.0);
+        let min_x = bounds.min.x + 6.0;
+        let min_y = bounds.min.y + 6.0;
+        let max_x = (bounds.max.x - menu_w - 6.0).max(min_x);
+        let max_y = (bounds.max.y - menu_h - 6.0).max(min_y);
+        let menu_pos = Pos2::new(raw_pos.x.clamp(min_x, max_x), raw_pos.y.clamp(min_y, max_y));
+
+        let menu_bg = Color32::from_rgb(
+            colors.terminal_bg.r().saturating_add(4),
+            colors.terminal_bg.g().saturating_add(5),
+            colors.terminal_bg.b().saturating_add(6),
+        );
+        let row_hover_bg = Color32::from_rgb(
+            menu_bg.r().saturating_add(12),
+            menu_bg.g().saturating_add(14),
+            menu_bg.b().saturating_add(16),
+        );
+        let label_font = FontId::new(11.5, FontFamily::Monospace);
+        let shortcut_font = FontId::new(10.5, FontFamily::Monospace);
+
+        let mut triggered_action: Option<TitlebarMenuAction> = None;
+        let mut menu_rect = Rect::from_min_size(menu_pos, Vec2::new(menu_w, menu_h));
+
+        let area_frame = egui::Frame {
+            fill: menu_bg,
+            stroke: Stroke::new(1.0_f32, colors.border),
+            corner_radius: egui::CornerRadius::same(6),
+            inner_margin: Margin::same(0),
+            outer_margin: Margin::same(0),
+            shadow: egui::Shadow::NONE,
+        };
+
+        egui::Area::new(egui::Id::new("titlebar_dropdown_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                area_frame.show(ui, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(menu_w, menu_h), Sense::hover());
+                    menu_rect = rect;
+                    let painter = ui.painter_at(rect);
+                    let mut y = rect.min.y + pad_y;
+
+                    for (sec_idx, section) in sections.iter().enumerate() {
+                        if sec_idx > 0 {
+                            let line_y = y + (divider_h * 0.5).floor() + 0.5;
+                            painter.line_segment(
+                                [
+                                    Pos2::new(rect.min.x + 1.0, line_y),
+                                    Pos2::new(rect.max.x - 1.0, line_y),
+                                ],
+                                Stroke::new(1.0_f32, colors.border),
+                            );
+                            y += divider_h;
+                        }
+
+                        for (row_idx, row) in section.iter().enumerate() {
+                            let row_rect = Rect::from_min_size(
+                                Pos2::new(rect.min.x + pad_x, y),
+                                Vec2::new(menu_w - pad_x * 2.0, row_h),
+                            );
+                            let resp = ui.interact(
+                                row_rect,
+                                ui.make_persistent_id(("titlebar_menu_row", sec_idx, row_idx)),
+                                Sense::click(),
+                            );
+
+                            if resp.hovered() {
+                                painter.rect_filled(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    row_hover_bg,
+                                );
+                                ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                            }
+
+                            painter.text(
+                                Pos2::new(row_rect.min.x + 8.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                row.label,
+                                label_font.clone(),
+                                colors.header_text,
+                            );
+
+                            if let Some(shortcut) = row.shortcut {
+                                painter.text(
+                                    Pos2::new(row_rect.max.x - 8.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    shortcut,
+                                    shortcut_font.clone(),
+                                    colors.muted_text,
+                                );
+                            }
+
+                            if resp.clicked() {
+                                triggered_action = Some(row.action);
+                            }
+
+                            y += row_h;
+                        }
+                    }
+                });
+            });
+
+        if let Some(action) = triggered_action {
+            self.titlebar_menu = None;
+            match action {
+                TitlebarMenuAction::NewTab => {
+                    let (rows, cols) = self.last_canvas_size;
+                    if let Err(err) = self.spawn_tab(ctx, rows, cols) {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                TitlebarMenuAction::OpenUsage => {
+                    self.open_or_focus_usage_tab(ctx);
+                }
+                TitlebarMenuAction::OpenSettings => {
+                    self.about_open = false;
+                    self.settings_open = true;
+                    self.listening_shortcut = None;
+                    self.shortcut_notice = None;
+                }
+                TitlebarMenuAction::About => {
+                    self.settings_open = false;
+                    self.listening_shortcut = None;
+                    self.shortcut_notice = None;
+                    self.about_open = true;
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        // Ignore pointer presses on the anchor button so its click handler can toggle cleanly.
+        if !just_opened {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|p| !menu_rect.contains(p) && !anchor_rect.contains(p))
+                        .unwrap_or(true)
+            });
+            if clicked_outside {
+                self.titlebar_menu = None;
                 ctx.request_repaint();
             }
         }
@@ -4764,6 +5028,236 @@ impl SackTerminalApp {
             }
         }
     }
+
+    fn render_about_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &Context,
+        full_rect: Rect,
+        colors: &UiColors,
+    ) {
+        let backdrop_color = Color32::from_rgba_unmultiplied(0, 0, 0, 145);
+        ui.painter().rect_filled(full_rect, 0.0, backdrop_color);
+
+        let modal_w = 436.0_f32.min((full_rect.width() - 40.0).max(300.0));
+        let modal_h = 240.0_f32.min((full_rect.height() - 40.0).max(200.0));
+        let modal_rect = Rect::from_center_size(full_rect.center(), Vec2::new(modal_w, modal_h));
+
+        let backdrop_resp = ui.interact(
+            full_rect,
+            ui.make_persistent_id("about_modal_backdrop"),
+            Sense::click_and_drag(),
+        );
+        if backdrop_resp.clicked() {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !modal_rect.contains(pos) {
+                    self.about_open = false;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+
+        let painter = ui.painter_at(modal_rect);
+        painter.rect_filled(modal_rect, 6.0, colors.sidebar_bg);
+        painter.rect_stroke(
+            modal_rect,
+            6.0,
+            Stroke::new(1.0_f32, colors.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let header_h = 38.0;
+        let header_rect = Rect::from_min_size(modal_rect.min, Vec2::new(modal_w, header_h));
+        painter.line_segment(
+            [
+                Pos2::new(header_rect.min.x, header_rect.max.y),
+                Pos2::new(header_rect.max.x, header_rect.max.y),
+            ],
+            Stroke::new(1.0_f32, colors.border),
+        );
+
+        painter.text(
+            Pos2::new(header_rect.min.x + 16.0, header_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "About Sack Terminal",
+            FontId::new(12.0, FontFamily::Monospace),
+            colors.header_text,
+        );
+
+        let close_rect = Rect::from_min_size(
+            Pos2::new(header_rect.max.x - 36.0, header_rect.min.y),
+            Vec2::new(36.0, header_h),
+        );
+        let close_resp = ui.interact(
+            close_rect,
+            ui.make_persistent_id("about_modal_close_btn"),
+            Sense::click(),
+        );
+        if close_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+            painter.rect_filled(
+                Rect::from_center_size(close_rect.center(), Vec2::new(24.0, 24.0)),
+                3.0,
+                colors.row_hover_bg,
+            );
+        }
+        painter.text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            FontId::new(15.0, FontFamily::Monospace),
+            if close_resp.hovered() {
+                colors.header_text
+            } else {
+                colors.muted_text
+            },
+        );
+        if close_resp.clicked() {
+            self.about_open = false;
+            ctx.request_repaint();
+            return;
+        }
+
+        let left_x = modal_rect.min.x + 18.0;
+        let right_x = modal_rect.max.x - 18.0;
+        let mut y = header_rect.max.y + 18.0;
+
+        let title_font = FontId::new(14.5, FontFamily::Monospace);
+        let title_w = ui.fonts(|f| {
+            f.layout_no_wrap("Sack Terminal".to_string(), title_font.clone(), colors.header_text)
+                .size()
+                .x
+        });
+        painter.text(
+            Pos2::new(left_x, y),
+            egui::Align2::LEFT_TOP,
+            "Sack Terminal",
+            title_font,
+            colors.header_text,
+        );
+
+        let version_badge = concat!("v", env!("CARGO_PKG_VERSION"));
+        let badge_font = FontId::new(10.5, FontFamily::Monospace);
+        let badge_text_w = ui.fonts(|f| {
+            f.layout_no_wrap(version_badge.to_string(), badge_font.clone(), colors.muted_text)
+                .size()
+                .x
+        });
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(left_x + title_w + 10.0, y + 1.0),
+            Vec2::new(badge_text_w + 12.0, 18.0),
+        );
+        painter.rect_filled(badge_rect, 4.0, colors.terminal_bg);
+        painter.rect_stroke(
+            badge_rect,
+            4.0,
+            Stroke::new(1.0_f32, colors.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            version_badge,
+            badge_font,
+            colors.muted_text,
+        );
+
+        y += 28.0;
+        let desc_font = FontId::new(11.5, FontFamily::Monospace);
+        painter.text(
+            Pos2::new(left_x, y),
+            egui::Align2::LEFT_TOP,
+            "Native cross-platform terminal emulator in Rust.",
+            desc_font.clone(),
+            colors.file_text,
+        );
+        y += 17.0;
+        painter.text(
+            Pos2::new(left_x, y),
+            egui::Align2::LEFT_TOP,
+            "Minimal GPU-rendered workspace with integrated Git explorer.",
+            desc_font,
+            colors.muted_text,
+        );
+
+        y += 26.0;
+        painter.line_segment(
+            [Pos2::new(left_x, y), Pos2::new(right_x, y)],
+            Stroke::new(1.0_f32, colors.border),
+        );
+
+        y += 14.0;
+        let key_font = FontId::new(11.0, FontFamily::Monospace);
+        let val_font = FontId::new(11.0, FontFamily::Monospace);
+        let row_step = 24.0;
+
+        let static_rows = [
+            ("Version", env!("CARGO_PKG_VERSION")),
+            ("License", env!("CARGO_PKG_LICENSE")),
+        ];
+        for (label, value) in static_rows {
+            let row_mid_y = y + 9.0;
+            painter.text(
+                Pos2::new(left_x, row_mid_y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                key_font.clone(),
+                colors.muted_text,
+            );
+            painter.text(
+                Pos2::new(right_x, row_mid_y),
+                egui::Align2::RIGHT_CENTER,
+                value,
+                val_font.clone(),
+                colors.header_text,
+            );
+            y += row_step;
+        }
+
+        let repo_mid_y = y + 9.0;
+        painter.text(
+            Pos2::new(left_x, repo_mid_y),
+            egui::Align2::LEFT_CENTER,
+            "Repository",
+            key_font,
+            colors.muted_text,
+        );
+
+        let repo_size = ui.fonts(|f| {
+            f.layout_no_wrap(REPO_DISPLAY.to_string(), val_font.clone(), colors.accent)
+                .size()
+        });
+        let repo_rect = Rect::from_min_size(
+            Pos2::new(right_x - repo_size.x, repo_mid_y - repo_size.y * 0.5),
+            repo_size,
+        );
+        let repo_resp = ui.interact(
+            repo_rect.expand2(Vec2::new(2.0, 3.0)),
+            ui.make_persistent_id("about_modal_repo_link"),
+            Sense::click(),
+        );
+        if repo_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+            painter.line_segment(
+                [
+                    Pos2::new(repo_rect.min.x, repo_rect.max.y + 1.0),
+                    Pos2::new(repo_rect.max.x, repo_rect.max.y + 1.0),
+                ],
+                Stroke::new(1.0_f32, colors.accent),
+            );
+        }
+        painter.text(
+            Pos2::new(right_x, repo_mid_y),
+            egui::Align2::RIGHT_CENTER,
+            REPO_DISPLAY,
+            val_font,
+            colors.accent,
+        );
+        if repo_resp.clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
+        }
+    }
 }
 
 impl eframe::App for SackTerminalApp {
@@ -4841,6 +5335,9 @@ impl eframe::App for SackTerminalApp {
                 if self.settings_open {
                     let latest_colors = self.cached_colors;
                     self.render_settings_modal(ui, ctx, full_rect, &latest_colors);
+                } else if self.about_open {
+                    let latest_colors = self.cached_colors;
+                    self.render_about_modal(ui, ctx, full_rect, &latest_colors);
                 }
 
                 if !is_maximized {
@@ -4857,6 +5354,10 @@ impl eframe::App for SackTerminalApp {
         if self.tab_context_menu.is_some() {
             let latest_colors = self.cached_colors;
             self.render_tab_context_menu(ctx, menu_bounds, &latest_colors);
+        }
+        if self.titlebar_menu.is_some() {
+            let latest_colors = self.cached_colors;
+            self.render_titlebar_menu(ctx, menu_bounds, &latest_colors);
         }
     }
 }
