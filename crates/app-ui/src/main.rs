@@ -289,24 +289,22 @@ impl PaneNode {
         let mut extracted_pane = None;
 
         if let PaneNode::Split { first, second, .. } = self {
-            if let PaneNode::Leaf(ref p) = **first {
-                if p.id == target_id {
-                    let old_first = std::mem::replace(&mut **first, PaneNode::Placeholder);
-                    if let PaneNode::Leaf(p) = old_first {
-                        extracted_pane = Some(p);
-                    }
-                    let second_node = std::mem::replace(&mut **second, PaneNode::Placeholder);
-                    replace_with = Some(second_node);
+            let first_matches = matches!(&**first, PaneNode::Leaf(p) if p.id == target_id);
+            let second_matches = matches!(&**second, PaneNode::Leaf(p) if p.id == target_id);
+            if first_matches {
+                let old_first = std::mem::replace(&mut **first, PaneNode::Placeholder);
+                if let PaneNode::Leaf(p) = old_first {
+                    extracted_pane = Some(p);
                 }
-            } else if let PaneNode::Leaf(ref p) = **second {
-                if p.id == target_id {
-                    let old_second = std::mem::replace(&mut **second, PaneNode::Placeholder);
-                    if let PaneNode::Leaf(p) = old_second {
-                        extracted_pane = Some(p);
-                    }
-                    let first_node = std::mem::replace(&mut **first, PaneNode::Placeholder);
-                    replace_with = Some(first_node);
+                let second_node = std::mem::replace(&mut **second, PaneNode::Placeholder);
+                replace_with = Some(second_node);
+            } else if second_matches {
+                let old_second = std::mem::replace(&mut **second, PaneNode::Placeholder);
+                if let PaneNode::Leaf(p) = old_second {
+                    extracted_pane = Some(p);
                 }
+                let first_node = std::mem::replace(&mut **first, PaneNode::Placeholder);
+                replace_with = Some(first_node);
             }
         }
 
@@ -542,7 +540,11 @@ impl TabEntry {
             TabKind::Terminal {
                 root_pane,
                 focused_pane_id,
-            } => root_pane.find_pane(*focused_pane_id),
+            } => root_pane.find_pane(*focused_pane_id).or_else(|| {
+                root_pane
+                    .first_pane_id()
+                    .and_then(|id| root_pane.find_pane(id))
+            }),
             TabKind::Usage => None,
         }
     }
@@ -552,7 +554,14 @@ impl TabEntry {
             TabKind::Terminal {
                 root_pane,
                 focused_pane_id,
-            } => root_pane.find_pane_mut(*focused_pane_id),
+            } => {
+                if root_pane.find_pane(*focused_pane_id).is_none() {
+                    if let Some(first_id) = root_pane.first_pane_id() {
+                        *focused_pane_id = first_id;
+                    }
+                }
+                root_pane.find_pane_mut(*focused_pane_id)
+            }
             TabKind::Usage => None,
         }
     }
@@ -560,8 +569,15 @@ impl TabEntry {
     fn focused_pane_id(&self) -> Option<PaneId> {
         match &self.kind {
             TabKind::Terminal {
-                focused_pane_id, ..
-            } => Some(*focused_pane_id),
+                root_pane,
+                focused_pane_id,
+            } => {
+                if root_pane.find_pane(*focused_pane_id).is_some() {
+                    Some(*focused_pane_id)
+                } else {
+                    root_pane.first_pane_id()
+                }
+            }
             TabKind::Usage => None,
         }
     }
@@ -635,7 +651,7 @@ impl TabEntry {
         }
         if let Some(mut pane) = root_pane.remove_pane(target_id) {
             pane.close();
-            if *focused_pane_id == target_id {
+            if *focused_pane_id == target_id || root_pane.find_pane(*focused_pane_id).is_none() {
                 if let Some(first_id) = root_pane.first_pane_id() {
                     *focused_pane_id = first_id;
                 }
@@ -917,7 +933,14 @@ impl SackTerminalApp {
             return Ok(());
         };
 
-        let target_id = *focused_pane_id;
+        let target_id = if root_pane.find_pane(*focused_pane_id).is_some() {
+            *focused_pane_id
+        } else if let Some(first_id) = root_pane.first_pane_id() {
+            *focused_pane_id = first_id;
+            first_id
+        } else {
+            return Ok(());
+        };
         let new_pane_id = PaneId(self.next_session_num);
         self.next_session_num += 1;
 
@@ -1209,9 +1232,11 @@ impl SackTerminalApp {
     fn close_pane_or_tab(&mut self, ctx: &Context, tab_idx: usize, pane_id: PaneId) {
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             if tab.pane_count() > 1 {
-                self.usage_tracker.on_pane_closed(pane_id);
-                let _ = tab.close_pane(pane_id);
-                ctx.request_repaint();
+                if tab.close_pane(pane_id) {
+                    self.usage_tracker.on_pane_closed(pane_id);
+                    self.pane_context_menu = None;
+                    ctx.request_repaint();
+                }
                 return;
             }
         }
@@ -1911,13 +1936,27 @@ impl SackTerminalApp {
                                         outgoing_bytes.push(0x03);
                                     }
                                 }
-                                Key::D => outgoing_bytes.push(0x04),
-                                Key::L => outgoing_bytes.push(0x0C),
-                                Key::Z => outgoing_bytes.push(0x1A),
-                                Key::A => outgoing_bytes.push(0x01),
-                                Key::E => outgoing_bytes.push(0x05),
-                                Key::U => outgoing_bytes.push(0x15),
-                                Key::K => outgoing_bytes.push(0x0B),
+                                Key::D if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x04);
+                                }
+                                Key::L if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x0C);
+                                }
+                                Key::Z if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x1A);
+                                }
+                                Key::A if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x01);
+                                }
+                                Key::E if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x05);
+                                }
+                                Key::U if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x15);
+                                }
+                                Key::K if !modifiers.shift && !modifiers.alt => {
+                                    outgoing_bytes.push(0x0B);
+                                }
                                 _ => {}
                             }
                         } else if modifiers.alt {
