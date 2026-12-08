@@ -22,7 +22,6 @@ mod usage;
 use usage::{render_usage_tab, SessionUsageRow, UsageTracker, UsageUiAction};
 
 const TITLEBAR_HEIGHT: f32 = 38.0;
-const PANE_HEADER_HEIGHT: f32 = 22.0;
 const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -4406,8 +4405,6 @@ impl SackTerminalApp {
         let Some(active_tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-        let tab_num = active_tab.num;
-        let tab_custom_title = active_tab.custom_title.clone();
         let TabKind::Terminal {
             root_pane,
             focused_pane_id,
@@ -4429,19 +4426,6 @@ impl SackTerminalApp {
         for (pane_id, p_rect) in pane_rects {
             let is_focused = pane_id == focused_id;
             if let Some(pane) = root_pane.find_pane_mut(pane_id) {
-                let pane_title = if is_split {
-                    if let Some(ref agent) = pane.detected_agent {
-                        format!("{agent} {}", pane.id.0)
-                    } else if pane.id.0 == tab_num {
-                        tab_custom_title
-                            .clone()
-                            .unwrap_or_else(|| format!("Terminal {}", pane.id.0))
-                    } else {
-                        format!("Terminal {}", pane.id.0)
-                    }
-                } else {
-                    String::new()
-                };
                 ui.with_clip_rect(p_rect, |pane_ui| {
                     Self::render_single_pane(
                         pane_ui,
@@ -4450,7 +4434,6 @@ impl SackTerminalApp {
                         pane,
                         is_focused,
                         is_split,
-                        &pane_title,
                         colors,
                         &self.config.theme,
                         &font_id,
@@ -4505,8 +4488,7 @@ impl SackTerminalApp {
         pane_rect: Rect,
         pane: &mut TerminalPane,
         is_focused: bool,
-        show_header: bool,
-        pane_title: &str,
+        is_split: bool,
         colors: &UiColors,
         palette: &ThemePalette,
         font_id: &FontId,
@@ -4519,155 +4501,46 @@ impl SackTerminalApp {
         last_error: &mut Option<String>,
         last_canvas_size: &mut (u16, u16),
     ) {
-        let body_rect = if show_header && pane_rect.height() > PANE_HEADER_HEIGHT + 4.0 {
-            let header_rect = Rect::from_min_size(
-                pane_rect.min,
-                Vec2::new(pane_rect.width(), PANE_HEADER_HEIGHT),
-            );
-            let header_painter = ui.painter_at(header_rect);
-            header_painter.rect_filled(header_rect, 0.0, colors.sidebar_bg);
-            header_painter.line_segment(
-                [
-                    Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
-                    Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
-                ],
-                Stroke::new(1.0, colors.border),
-            );
+        let painter = ui.painter_at(pane_rect);
+        painter.rect_filled(pane_rect, 0.0, colors.terminal_bg);
 
-            let btn_w = 20.0_f32;
-            let btn_h = 18.0_f32;
-            let btn_y = header_rect.center().y - btn_h * 0.5;
-            let right_pad = 4.0_f32;
-            let btn_gap = 2.0_f32;
-
+        let pointer_in_pane = is_split
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .map(|pos| pane_rect.contains(pos))
+                .unwrap_or(false);
+        let hover_close_btn = if pointer_in_pane {
+            let btn_size = 18.0_f32;
+            let margin = 6.0_f32;
             let close_rect = Rect::from_min_size(
-                Pos2::new(header_rect.max.x - right_pad - btn_w, btn_y),
-                Vec2::new(btn_w, btn_h),
+                Pos2::new(
+                    pane_rect.max.x - margin - btn_size,
+                    pane_rect.min.y + margin,
+                ),
+                Vec2::new(btn_size, btn_size),
             );
-            let menu_rect = Rect::from_min_size(
-                Pos2::new(close_rect.min.x - btn_gap - btn_w, btn_y),
-                Vec2::new(btn_w, btn_h),
-            );
-            let hdr_body_rect = Rect::from_min_max(
-                header_rect.min,
-                Pos2::new((menu_rect.min.x - 2.0).max(header_rect.min.x), header_rect.max.y),
-            );
-
             let close_resp = ui.interact(
                 close_rect,
-                ui.make_persistent_id(("pane_hdr_close", pane.id.0)),
+                ui.make_persistent_id(("pane_hover_close", pane.id.0)),
                 Sense::click(),
             );
-            let menu_resp = ui.interact(
-                menu_rect,
-                ui.make_persistent_id(("pane_hdr_menu", pane.id.0)),
-                Sense::click(),
-            );
-            let hdr_resp = ui.interact(
-                hdr_body_rect,
-                ui.make_persistent_id(("pane_hdr_body", pane.id.0)),
-                Sense::click(),
-            );
-
-            if close_resp.hovered() || menu_resp.hovered() {
+            if close_resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
-
             if close_resp.clicked() {
                 *close_pane_target = Some(pane.id);
-            } else if menu_resp.clicked() {
-                *set_focused_pane = Some(pane.id);
-                *open_pane_menu = Some((pane.id, Pos2::new(menu_rect.min.x, header_rect.max.y + 2.0)));
-            } else if hdr_resp.clicked() {
-                *set_focused_pane = Some(pane.id);
-            } else if hdr_resp.secondary_clicked() {
-                *set_focused_pane = Some(pane.id);
-                let pos = ctx
-                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
-                    .unwrap_or_else(|| Pos2::new(menu_rect.min.x, header_rect.max.y + 2.0));
-                *open_pane_menu = Some((pane.id, pos));
             }
-
-            if is_focused {
-                let tri_size = 7.0_f32;
-                let tl = header_rect.min;
-                header_painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        tl,
-                        Pos2::new(tl.x + tri_size, tl.y),
-                        Pos2::new(tl.x, tl.y + tri_size),
-                    ],
-                    colors.accent,
-                    Stroke::NONE,
-                ));
-            }
-
-            let title_x = header_rect.min.x + 11.0;
-            let max_title_w = (hdr_body_rect.max.x - title_x - 4.0).max(0.0);
-            if max_title_w > 8.0 {
-                let title_font = FontId::new(11.0, FontFamily::Proportional);
-                let display_title =
-                    Self::truncate_with_ellipsis(ui, pane_title, &title_font, max_title_w);
-                let title_color = if is_focused {
-                    colors.header_text
-                } else {
-                    colors.muted_text
-                };
-                header_painter.text(
-                    Pos2::new(title_x, header_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    display_title,
-                    title_font,
-                    title_color,
-                );
-            }
-
-            if menu_resp.hovered() {
-                header_painter.rect_filled(menu_rect, 3.0, colors.row_hover_bg);
-            }
-            let menu_icon_color = if menu_resp.hovered() || is_focused {
-                colors.header_text
-            } else {
-                colors.muted_text
-            };
-            let mc = menu_rect.center();
-            for dy in [-3.5_f32, 0.0, 3.5] {
-                header_painter.circle_filled(Pos2::new(mc.x, mc.y + dy), 1.05, menu_icon_color);
-            }
-
-            if close_resp.hovered() {
-                header_painter.rect_filled(close_rect, 3.0, colors.row_hover_bg);
-            }
-            let close_icon_color = if close_resp.hovered() {
-                colors.header_text
-            } else {
-                colors.muted_text
-            };
-            let cc = close_rect.center();
-            let d = 3.2_f32;
-            let close_stroke = Stroke::new(1.2, close_icon_color);
-            header_painter.line_segment(
-                [Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)],
-                close_stroke,
-            );
-            header_painter.line_segment(
-                [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
-                close_stroke,
-            );
-
-            Rect::from_min_max(Pos2::new(pane_rect.min.x, header_rect.max.y), pane_rect.max)
+            Some((close_rect, close_resp.hovered()))
         } else {
-            pane_rect
+            None
         };
-
-        let painter = ui.painter_at(body_rect);
-        painter.rect_filled(body_rect, 0.0, colors.terminal_bg);
+        let over_close_btn = hover_close_btn.map(|(_, hovered)| hovered).unwrap_or(false);
 
         let content_id = ui.make_persistent_id(("pane_content_body", pane.id.0));
-        let content_resp = ui.interact(body_rect, content_id, Sense::click_and_drag());
+        let content_resp = ui.interact(pane_rect, content_id, Sense::click_and_drag());
 
         let inner_padding = 6.0;
-        let inner_rect = body_rect.shrink(inner_padding);
+        let inner_rect = pane_rect.shrink(inner_padding);
         let available_width = inner_rect.width();
         let available_height = inner_rect.height();
 
@@ -4778,8 +4651,8 @@ impl SackTerminalApp {
             GridPos::new(abs_row, vis_col)
         };
 
-        // Botón izquierdo (Primary): inicio de selección, actualización al arrastrar y limpieza en clic simple
-        let primary_pressed_here = content_resp.hovered()
+        let primary_pressed_here = !over_close_btn
+            && content_resp.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         if primary_pressed_here {
             *set_focused_pane = Some(pane.id);
@@ -4789,7 +4662,7 @@ impl SackTerminalApp {
             }
         }
 
-        if content_resp.dragged_by(egui::PointerButton::Primary) {
+        if !over_close_btn && content_resp.dragged_by(egui::PointerButton::Primary) {
             *set_focused_pane = Some(pane.id);
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                 let current_pos = screen_to_grid_pos(pos);
@@ -4797,7 +4670,7 @@ impl SackTerminalApp {
                 pane.selection = Some((origin, current_pos));
                 ctx.request_repaint();
             }
-        } else if content_resp.clicked_by(egui::PointerButton::Primary) {
+        } else if !over_close_btn && content_resp.clicked_by(egui::PointerButton::Primary) {
             *set_focused_pane = Some(pane.id);
             pane.selection = None;
             pane.drag_origin = None;
@@ -5070,9 +4943,10 @@ impl SackTerminalApp {
                     .size()
             });
             let badge_padding = Vec2::new(8.0, 3.0);
+            let badge_right_offset = if is_split { 30.0 } else { 12.0 };
             let badge_rect = Rect::from_min_size(
                 Pos2::new(
-                    pane_rect.max.x - text_size.x - badge_padding.x * 2.0 - 12.0,
+                    pane_rect.max.x - text_size.x - badge_padding.x * 2.0 - badge_right_offset,
                     pane_rect.min.y + 6.0,
                 ),
                 text_size + badge_padding * 2.0,
@@ -5100,6 +4974,28 @@ impl SackTerminalApp {
                 badge_text,
                 badge_font,
                 colors.accent,
+            );
+        }
+
+        if let Some((close_rect, close_hovered)) = hover_close_btn {
+            if close_hovered {
+                painter.rect_filled(close_rect, 3.0, colors.row_hover_bg);
+            }
+            let icon_color = if close_hovered {
+                colors.header_text
+            } else {
+                colors.muted_text
+            };
+            let c = close_rect.center();
+            let d = 3.2_f32;
+            let stroke = Stroke::new(1.2, icon_color);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
             );
         }
     }
