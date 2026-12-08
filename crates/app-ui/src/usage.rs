@@ -687,7 +687,7 @@ pub fn render_usage_tab(
                     rp.vline(
                         row_rect.min.x + half_w,
                         row_rect.min.y + 2.0..=row_rect.max.y - 2.0,
-                        Stroke::new(1.0, colors.border),
+                        Stroke::new(1.0_f32, colors.border),
                     );
 
                     draw_quota_window_column(
@@ -796,7 +796,7 @@ pub fn render_usage_tab(
             hp.hline(
                 hdr_rect.x_range(),
                 hdr_rect.max.y,
-                Stroke::new(1.0, colors.border),
+                Stroke::new(1.0_f32, colors.border),
             );
 
             if rows.is_empty() {
@@ -914,7 +914,7 @@ pub fn render_usage_tab(
                     rp.hline(
                         row_rect.x_range(),
                         row_rect.max.y,
-                        Stroke::new(1.0, colors.border),
+                        Stroke::new(1.0_f32, colors.border),
                     );
                 }
             }
@@ -1322,7 +1322,7 @@ fn extract_refresh_time(s: &str) -> Option<(Option<Duration>, String)> {
 fn draw_h_divider(ui: &mut egui::Ui, width: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter_at(rect)
-        .hline(rect.x_range(), rect.min.y, Stroke::new(1.0, color));
+        .hline(rect.x_range(), rect.min.y, Stroke::new(1.0_f32, color));
 }
 
 fn draw_flat_button(
@@ -1345,7 +1345,7 @@ fn draw_flat_button(
         rect,
         0.0,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if accent_border && resp.hovered() {
                 colors.accent
             } else {
