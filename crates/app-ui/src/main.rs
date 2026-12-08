@@ -425,6 +425,36 @@ impl PaneNode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabDotColor {
+    Coral,
+    Green,
+    Amber,
+    Blue,
+    Violet,
+}
+
+impl TabDotColor {
+    const ALL: [Option<Self>; 6] = [
+        None,
+        Some(Self::Coral),
+        Some(Self::Green),
+        Some(Self::Amber),
+        Some(Self::Blue),
+        Some(Self::Violet),
+    ];
+
+    fn color32(self) -> Color32 {
+        match self {
+            Self::Coral => Color32::from_rgb(0xE8, 0x7A, 0x7A),
+            Self::Green => Color32::from_rgb(0x4E, 0xC9, 0x94),
+            Self::Amber => Color32::from_rgb(0xE5, 0xB5, 0x67),
+            Self::Blue => Color32::from_rgb(0x6C, 0xA6, 0xEA),
+            Self::Violet => Color32::from_rgb(0xB3, 0x88, 0xEB),
+        }
+    }
+}
+
 enum TabKind {
     Terminal {
         root_pane: PaneNode,
@@ -437,6 +467,7 @@ struct TabEntry {
     num: u64,
     custom_title: Option<String>,
     pinned: bool,
+    dot_color: Option<TabDotColor>,
     kind: TabKind,
 }
 
@@ -447,6 +478,7 @@ impl TabEntry {
             num,
             custom_title: None,
             pinned: false,
+            dot_color: None,
             kind: TabKind::Terminal {
                 root_pane: PaneNode::Leaf(initial_pane),
                 focused_pane_id,
@@ -459,6 +491,7 @@ impl TabEntry {
             num,
             custom_title: None,
             pinned: false,
+            dot_color: None,
             kind: TabKind::Usage,
         }
     }
@@ -661,6 +694,7 @@ enum TabContextAction {
     Close,
     CloseOthers,
     CloseToRight,
+    SetDotColor(Option<TabDotColor>),
 }
 
 pub struct SackTerminalApp {
@@ -2634,6 +2668,8 @@ impl SackTerminalApp {
                 }
             } else if !tab.any_alive() {
                 colors.ignored_text
+            } else if let Some(custom) = tab.dot_color {
+                custom.color32()
             } else if has_active_agent {
                 colors.accent
             } else {
@@ -3043,6 +3079,7 @@ impl SackTerminalApp {
 
         let is_usage = tab.is_usage();
         let is_pinned = tab.pinned;
+        let current_dot_color = tab.dot_color;
         let tab_count = self.tabs.len();
         let pinned_count = self.pinned_tab_count();
         let can_move_left = if is_pinned {
@@ -3168,12 +3205,19 @@ impl SackTerminalApp {
         let pad_y = 6.0_f32;
         let row_h = 26.0_f32;
         let divider_h = 9.0_f32;
+        let color_row_h = 30.0_f32;
 
         let total_rows: usize = sections.iter().map(Vec::len).sum();
         let divider_count = sections.len().saturating_sub(1);
+        let color_section_h = if !is_usage {
+            divider_h + color_row_h
+        } else {
+            0.0
+        };
         let menu_h = pad_y * 2.0
             + (total_rows as f32) * row_h
-            + (divider_count as f32) * divider_h;
+            + (divider_count as f32) * divider_h
+            + color_section_h;
 
         let min_x = bounds.min.x + 6.0;
         let min_y = bounds.min.y + 6.0;
@@ -3290,6 +3334,63 @@ impl SackTerminalApp {
                             y += row_h;
                         }
                     }
+
+                    if !is_usage {
+                        let line_y = y + (divider_h * 0.5).floor() + 0.5;
+                        painter.line_segment(
+                            [
+                                Pos2::new(rect.min.x + 1.0, line_y),
+                                Pos2::new(rect.max.x - 1.0, line_y),
+                            ],
+                            Stroke::new(1.0_f32, colors.border),
+                        );
+                        y += divider_h;
+
+                        let inner_left = rect.min.x + pad_x + 6.0;
+                        let inner_w = menu_w - pad_x * 2.0 - 12.0;
+                        let slot_w = inner_w / (TabDotColor::ALL.len() as f32);
+                        let center_y = y + color_row_h * 0.5;
+
+                        for (dot_idx, choice) in TabDotColor::ALL.iter().copied().enumerate() {
+                            let center = Pos2::new(
+                                inner_left + slot_w * (dot_idx as f32 + 0.5),
+                                center_y,
+                            );
+                            let hit_rect =
+                                Rect::from_center_size(center, Vec2::new(22.0, 22.0));
+                            let resp = ui.interact(
+                                hit_rect,
+                                ui.make_persistent_id(("tab_ctx_dot", dot_idx)),
+                                Sense::click(),
+                            );
+
+                            let fill = choice
+                                .map(TabDotColor::color32)
+                                .unwrap_or(colors.muted_text);
+                            painter.circle_filled(center, 5.5, fill);
+
+                            if current_dot_color == choice {
+                                painter.circle_stroke(
+                                    center,
+                                    8.5,
+                                    Stroke::new(1.5_f32, colors.header_text),
+                                );
+                            } else if resp.hovered() {
+                                painter.circle_stroke(
+                                    center,
+                                    8.5,
+                                    Stroke::new(1.0_f32, colors.muted_text),
+                                );
+                            }
+
+                            if resp.hovered() {
+                                ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                triggered_action = Some(TabContextAction::SetDotColor(choice));
+                            }
+                        }
+                    }
                 });
             });
 
@@ -3333,6 +3434,11 @@ impl SackTerminalApp {
                 }
                 TabContextAction::CloseToRight => {
                     self.close_tabs_to_right(ctx, tab_idx);
+                }
+                TabContextAction::SetDotColor(color) => {
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        tab.dot_color = color;
+                    }
                 }
             }
             ctx.request_repaint();
