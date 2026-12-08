@@ -516,21 +516,14 @@ impl TabEntry {
         if self.is_usage() {
             return String::from("Usage");
         }
-        let count = self.pane_count();
         let focused_agent = self
             .focused_pane()
             .and_then(|p| p.detected_agent.clone());
 
-        let base = if let Some(ref agent) = focused_agent {
+        if let Some(ref agent) = focused_agent {
             format!("{agent} {}", self.num)
         } else {
             format!("Terminal {}", self.num)
-        };
-
-        if count > 1 {
-            format!("{base} [{count}]")
-        } else {
-            base
         }
     }
 
@@ -701,6 +694,8 @@ enum TitlebarMenuAction {
 enum TabContextAction {
     SplitRight,
     SplitDown,
+    MoveToSplitRight,
+    MoveToSplitDown,
     Rename,
     Duplicate,
     TogglePin,
@@ -926,6 +921,88 @@ impl SackTerminalApp {
         }
         ctx.request_repaint();
         Ok(())
+    }
+
+    fn dock_tab_into_active_split(
+        &mut self,
+        ctx: &Context,
+        source_idx: usize,
+        direction: SplitDirection,
+    ) {
+        let active_idx = self.active_tab;
+        if source_idx == active_idx
+            || source_idx >= self.tabs.len()
+            || active_idx >= self.tabs.len()
+        {
+            return;
+        }
+
+        let is_single_terminal_source = matches!(
+            &self.tabs[source_idx].kind,
+            TabKind::Terminal {
+                root_pane: PaneNode::Leaf(_),
+                ..
+            }
+        );
+        if !is_single_terminal_source {
+            return;
+        }
+
+        let target_pane_id = match &self.tabs[active_idx].kind {
+            TabKind::Terminal {
+                root_pane,
+                focused_pane_id,
+            } => {
+                if root_pane.find_pane(*focused_pane_id).is_some() {
+                    Some(*focused_pane_id)
+                } else {
+                    root_pane.first_pane_id()
+                }
+            }
+            TabKind::Usage => None,
+        };
+        let Some(target_id) = target_pane_id else {
+            return;
+        };
+
+        let source_tab = self.tabs.remove(source_idx);
+        if source_idx < active_idx {
+            self.active_tab = active_idx - 1;
+        } else {
+            self.active_tab = active_idx;
+        }
+        self.editing_tab = None;
+        self.tab_context_menu = None;
+
+        let TabKind::Terminal {
+            root_pane: PaneNode::Leaf(mut moved_pane),
+            ..
+        } = source_tab.kind
+        else {
+            return;
+        };
+
+        moved_pane.initial_resize_done = false;
+        moved_pane.pending_pty_resize = None;
+        let moved_id = moved_pane.id;
+        let mut pane_opt = Some(moved_pane);
+
+        if let Some(dest_tab) = self.tabs.get_mut(self.active_tab) {
+            if let TabKind::Terminal {
+                root_pane,
+                focused_pane_id,
+            } = &mut dest_tab.kind
+            {
+                if root_pane.split_at(target_id, direction, &mut pane_opt) {
+                    *focused_pane_id = moved_id;
+                }
+            }
+        }
+        if let Some(mut unplaced) = pane_opt {
+            self.usage_tracker.on_pane_closed(unplaced.id);
+            unplaced.close();
+        }
+        ctx.request_repaint();
     }
 
     fn close_tab(&mut self, ctx: &Context, index: usize) {
@@ -3128,6 +3205,13 @@ impl SackTerminalApp {
         let is_usage = tab.is_usage();
         let is_pinned = tab.pinned;
         let current_dot_color = tab.dot_color;
+        let is_active_tab = tab_idx == self.active_tab;
+        let tab_pane_count = tab.pane_count();
+        let active_is_terminal = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| !t.is_usage())
+            .unwrap_or(false);
         let tab_count = self.tabs.len();
         let pinned_count = self.pinned_tab_count();
         let can_move_left = if is_pinned {
@@ -3176,20 +3260,37 @@ impl SackTerminalApp {
 
         let mut sections: Vec<Vec<MenuRow<'_>>> = Vec::new();
         if !is_usage {
-            sections.push(vec![
-                MenuRow {
-                    label: "Split Right",
-                    shortcut: Some(&split_v_kb),
-                    enabled: true,
-                    action: TabContextAction::SplitRight,
-                },
-                MenuRow {
-                    label: "Split Down",
-                    shortcut: Some(&split_h_kb),
-                    enabled: true,
-                    action: TabContextAction::SplitDown,
-                },
-            ]);
+            if is_active_tab {
+                sections.push(vec![
+                    MenuRow {
+                        label: "Split Right",
+                        shortcut: Some(&split_v_kb),
+                        enabled: true,
+                        action: TabContextAction::SplitRight,
+                    },
+                    MenuRow {
+                        label: "Split Down",
+                        shortcut: Some(&split_h_kb),
+                        enabled: true,
+                        action: TabContextAction::SplitDown,
+                    },
+                ]);
+            } else if tab_pane_count == 1 {
+                sections.push(vec![
+                    MenuRow {
+                        label: "Move to Split Right",
+                        shortcut: None,
+                        enabled: active_is_terminal,
+                        action: TabContextAction::MoveToSplitRight,
+                    },
+                    MenuRow {
+                        label: "Move to Split Down",
+                        shortcut: None,
+                        enabled: active_is_terminal,
+                        action: TabContextAction::MoveToSplitDown,
+                    },
+                ]);
+            }
         }
 
         let mut manage_rows = Vec::new();
@@ -3456,6 +3557,12 @@ impl SackTerminalApp {
                     if let Err(err) = self.split_active_pane(ctx, SplitDirection::Horizontal) {
                         self.last_error = Some(err.to_string());
                     }
+                }
+                TabContextAction::MoveToSplitRight => {
+                    self.dock_tab_into_active_split(ctx, tab_idx, SplitDirection::Vertical);
+                }
+                TabContextAction::MoveToSplitDown => {
+                    self.dock_tab_into_active_split(ctx, tab_idx, SplitDirection::Horizontal);
                 }
                 TabContextAction::Rename => {
                     self.start_rename_tab(ctx, tab_idx);
@@ -3919,12 +4026,8 @@ impl SackTerminalApp {
 
         let mut pane_rects = Vec::new();
         root_pane.compute_layout(canvas_rect, &mut pane_rects);
-        root_pane.draw_dividers(canvas_rect, ui.painter(), colors.border);
 
-        let is_multi_pane = root_pane.leaf_count() > 1;
         let focused_id = *focused_pane_id;
-
-        let mut close_pane_requested: Option<PaneId> = None;
         let mut set_focused_pane: Option<PaneId> = None;
         let mut font_zoom_delta: Option<f32> = None;
 
@@ -3938,13 +4041,11 @@ impl SackTerminalApp {
                         p_rect,
                         pane,
                         is_focused,
-                        is_multi_pane,
                         colors,
                         &self.config.theme,
                         &font_id,
                         char_width,
                         line_height,
-                        &mut close_pane_requested,
                         &mut set_focused_pane,
                         &mut font_zoom_delta,
                         &mut self.last_error,
@@ -3954,14 +4055,15 @@ impl SackTerminalApp {
             }
         }
 
+        let divider_painter = ui.painter_at(canvas_rect);
+        root_pane.draw_dividers(canvas_rect, &divider_painter, colors.border);
+
         if let Some(delta) = font_zoom_delta {
             self.config.adjust_font_size(delta);
             ctx.request_repaint();
         }
 
-        if let Some(closed_pane_id) = close_pane_requested {
-            self.close_pane_or_tab(ctx, self.active_tab, closed_pane_id);
-        } else if let Some(new_focus) = set_focused_pane {
+        if let Some(new_focus) = set_focused_pane {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.set_focused_pane_id(new_focus);
                 ctx.request_repaint();
@@ -3975,13 +4077,11 @@ impl SackTerminalApp {
         pane_rect: Rect,
         pane: &mut TerminalPane,
         is_focused: bool,
-        show_header: bool,
         colors: &UiColors,
         palette: &ThemePalette,
         font_id: &FontId,
         char_width: f32,
         line_height: f32,
-        close_pane_requested: &mut Option<PaneId>,
         set_focused_pane: &mut Option<PaneId>,
         font_zoom_delta: &mut Option<f32>,
         last_error: &mut Option<String>,
@@ -3990,122 +4090,11 @@ impl SackTerminalApp {
         let painter = ui.painter_at(pane_rect);
         painter.rect_filled(pane_rect, 0.0, colors.terminal_bg);
 
-        let header_height = if show_header { 20.0 } else { 0.0 };
-        let content_rect = Rect::from_min_max(
-            Pos2::new(pane_rect.min.x, pane_rect.min.y + header_height),
-            pane_rect.max,
-        );
-
-        // Header discreto del pane cuando hay múltiples paneles divididos
-        if show_header {
-            let header_rect = Rect::from_min_size(
-                pane_rect.min,
-                Vec2::new(pane_rect.width(), header_height),
-            );
-            let header_bg = if is_focused {
-                colors.tab_active_bg
-            } else {
-                colors.sidebar_bg
-            };
-            painter.rect_filled(header_rect, 0.0, header_bg);
-
-            let close_width = 24.0;
-            let header_title_rect = Rect::from_min_size(
-                header_rect.min,
-                Vec2::new((header_rect.width() - close_width).max(10.0), header_height),
-            );
-            let close_btn_rect = Rect::from_min_size(
-                Pos2::new(header_rect.max.x - close_width, header_rect.min.y),
-                Vec2::new(close_width, header_height),
-            );
-
-            // Interacción para header title (dar foco)
-            let header_title_id = ui.make_persistent_id(("pane_header_title", pane.id.0));
-            let header_title_resp = ui.interact(header_title_rect, header_title_id, Sense::click());
-            if header_title_resp.clicked() {
-                *set_focused_pane = Some(pane.id);
-            }
-
-            // Interacción para botón de cerrar pane
-            let close_id = ui.make_persistent_id(("pane_close_btn", pane.id.0));
-            let close_resp = ui.interact(close_btn_rect, close_id, Sense::click());
-            if close_resp.hovered() {
-                ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
-                let close_badge = Rect::from_center_size(close_btn_rect.center(), Vec2::new(16.0, 16.0));
-                painter.rect_filled(close_badge, 2.0, colors.row_hover_bg);
-            }
-            if close_resp.clicked() {
-                *close_pane_requested = Some(pane.id);
-            }
-
-            let dot_color = if !pane.last_alive {
-                colors.ignored_text
-            } else if pane.detected_agent.is_some() {
-                colors.accent
-            } else {
-                colors.muted_text
-            };
-            painter.circle_filled(
-                Pos2::new(header_rect.min.x + 10.0, header_rect.center().y),
-                3.0,
-                dot_color,
-            );
-
-            let raw_pane_label = if let Some(ref agent) = pane.detected_agent {
-                format!("{agent} (Pane {})", pane.id.0)
-            } else {
-                format!("Pane {}", pane.id.0)
-            };
-            let pane_header_font = FontId::new(10.5, FontFamily::Monospace);
-            let max_pane_label_w =
-                (close_btn_rect.min.x - 4.0 - (header_rect.min.x + 18.0)).max(12.0);
-            let pane_label = Self::truncate_with_ellipsis(
-                ui,
-                &raw_pane_label,
-                &pane_header_font,
-                max_pane_label_w,
-            );
-            painter.text(
-                Pos2::new(header_rect.min.x + 18.0, header_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                pane_label,
-                pane_header_font,
-                if is_focused {
-                    colors.header_text
-                } else {
-                    colors.muted_text
-                },
-            );
-
-            let close_color = if close_resp.hovered() {
-                colors.header_text
-            } else {
-                colors.muted_text
-            };
-            painter.text(
-                close_btn_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "×",
-                FontId::new(12.0, FontFamily::Monospace),
-                close_color,
-            );
-
-            // Divisor inferior del header
-            painter.line_segment(
-                [
-                    Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
-                    Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
-                ],
-                Stroke::new(1.0_f32, if is_focused { colors.accent } else { colors.border }),
-            );
-        }
-
-        // Interacción para clic, arrastre y menú contextual en el contenido del pane
         let content_id = ui.make_persistent_id(("pane_content_body", pane.id.0));
-        let content_resp = ui.interact(content_rect, content_id, Sense::click_and_drag());
+        let content_resp = ui.interact(pane_rect, content_id, Sense::click_and_drag());
 
         let inner_padding = 6.0;
-        let inner_rect = content_rect.shrink(inner_padding);
+        let inner_rect = pane_rect.shrink(inner_padding);
         let available_width = inner_rect.width();
         let available_height = inner_rect.height();
 
@@ -4269,6 +4258,14 @@ impl SackTerminalApp {
 
         let grid_painter = painter.with_clip_rect(inner_rect);
         let mut run_text = String::with_capacity(visible_cols);
+        let to_fg_color = |rgb: [u8; 3]| -> Color32 {
+            let base = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            if is_focused {
+                base
+            } else {
+                base.gamma_multiply(0.78)
+            }
+        };
 
         for (vis_row_idx, abs_line_idx) in (start_line..end_line).enumerate() {
             let row_cells: Option<&[Cell]> = if abs_line_idx < total_scrollback {
@@ -4369,7 +4366,7 @@ impl SackTerminalApp {
                             egui::Align2::LEFT_TOP,
                             &run_text,
                             font_id.clone(),
-                            Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]),
+                            to_fg_color(fg_rgb),
                         );
                         run_text.clear();
                     }
@@ -4386,7 +4383,7 @@ impl SackTerminalApp {
                             egui::Align2::LEFT_TOP,
                             &run_text,
                             font_id.clone(),
-                            Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]),
+                            to_fg_color(fg_rgb),
                         );
                         run_text.clear();
                     }
@@ -4398,7 +4395,7 @@ impl SackTerminalApp {
                         egui::Align2::LEFT_TOP,
                         glyph_str,
                         font_id.clone(),
-                        Color32::from_rgb(eff_fg[0], eff_fg[1], eff_fg[2]),
+                        to_fg_color(eff_fg),
                     );
                     continue;
                 }
@@ -4419,7 +4416,7 @@ impl SackTerminalApp {
                             egui::Align2::LEFT_TOP,
                             &run_text,
                             font_id.clone(),
-                            Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]),
+                            to_fg_color(fg_rgb),
                         );
                         run_text.clear();
                         run_fg = Some(eff_fg);
@@ -4436,13 +4433,12 @@ impl SackTerminalApp {
                     egui::Align2::LEFT_TOP,
                     &run_text,
                     font_id.clone(),
-                    Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2]),
+                    to_fg_color(fg_rgb),
                 );
             }
         }
 
-        // Cursor del terminal
-        if is_focused && pane.scroll_offset == 0 && grid.is_cursor_visible() {
+        if pane.scroll_offset == 0 && grid.is_cursor_visible() {
             let (cur_row, cur_col) = grid.cursor_position();
             if cur_row < visible_rows && cur_col < visible_cols {
                 let cur_x = inner_rect.min.x + (cur_col as f32) * char_width;
@@ -4452,37 +4448,52 @@ impl SackTerminalApp {
                     Vec2::new(char_width.max(7.0), line_height),
                 );
 
-                grid_painter.rect_filled(
-                    cursor_rect,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(
-                        colors.header_text.r(),
-                        colors.header_text.g(),
-                        colors.header_text.b(),
-                        180,
-                    ),
-                );
+                if is_focused {
+                    grid_painter.rect_filled(
+                        cursor_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(
+                            colors.header_text.r(),
+                            colors.header_text.g(),
+                            colors.header_text.b(),
+                            180,
+                        ),
+                    );
+                } else {
+                    grid_painter.rect_stroke(
+                        cursor_rect,
+                        0.0,
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                colors.header_text.r(),
+                                colors.header_text.g(),
+                                colors.header_text.b(),
+                                95,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
         }
 
         // Indicador discreto de scrollback y barra mínima de 2px cuando scroll_offset > 0
         if pane.scroll_offset > 0 {
-            // Scrollbar mínima de 2px sobre el borde derecho del área de contenido
             let total_lines = (total_scrollback + screen.len()).max(1);
             let visible_ratio = (visible_rows as f32 / total_lines as f32).clamp(0.05, 1.0);
-            let track_height = content_rect.height();
+            let track_height = pane_rect.height();
             let thumb_height = (track_height * visible_ratio).max(18.0);
             let max_scroll = total_scrollback.max(1);
             let scroll_progress =
                 1.0 - (pane.scroll_offset as f32 / max_scroll as f32).clamp(0.0, 1.0);
-            let thumb_y = content_rect.min.y + scroll_progress * (track_height - thumb_height);
+            let thumb_y = pane_rect.min.y + scroll_progress * (track_height - thumb_height);
             let thumb_rect = Rect::from_min_size(
-                Pos2::new(content_rect.max.x - 3.0, thumb_y),
+                Pos2::new(pane_rect.max.x - 3.0, thumb_y),
                 Vec2::new(2.0, thumb_height),
             );
             painter.rect_filled(thumb_rect, 1.0, colors.muted_text);
 
-            // Badge discreto en la esquina superior derecha: "↑ +N líneas"
             let badge_text = format!("↑ +{} líneas", pane.scroll_offset);
             let badge_font = FontId::new(10.5, FontFamily::Monospace);
             let text_size = ui.fonts(|f| {
@@ -4492,8 +4503,8 @@ impl SackTerminalApp {
             let badge_padding = Vec2::new(8.0, 3.0);
             let badge_rect = Rect::from_min_size(
                 Pos2::new(
-                    content_rect.max.x - text_size.x - badge_padding.x * 2.0 - 12.0,
-                    content_rect.min.y + 6.0,
+                    pane_rect.max.x - text_size.x - badge_padding.x * 2.0 - 12.0,
+                    pane_rect.min.y + 6.0,
                 ),
                 text_size + badge_padding * 2.0,
             );
@@ -4521,16 +4532,6 @@ impl SackTerminalApp {
                 badge_font,
                 colors.accent,
             );
-        }
-
-        // Borde indicador sutil cuando el pane está enfocado en modo split
-        if show_header {
-            let stroke = if is_focused {
-                Stroke::new(1.0_f32, colors.accent)
-            } else {
-                Stroke::new(1.0_f32, colors.border)
-            };
-            painter.rect_stroke(pane_rect, 0.0, stroke, egui::StrokeKind::Inside);
         }
     }
 
