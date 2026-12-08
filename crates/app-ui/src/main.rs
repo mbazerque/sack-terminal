@@ -640,6 +640,24 @@ enum SettingsSection {
     Shortcuts,
 }
 
+struct TabContextMenu {
+    tab_idx: usize,
+    pos: Pos2,
+    just_opened: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TabContextAction {
+    SplitRight,
+    SplitDown,
+    Duplicate,
+    MoveLeft,
+    MoveRight,
+    Close,
+    CloseOthers,
+    CloseToRight,
+}
+
 pub struct SackTerminalApp {
     config: AppConfig,
     cached_colors: UiColors,
@@ -652,6 +670,7 @@ pub struct SackTerminalApp {
     tabs: Vec<TabEntry>,
     active_tab: usize,
     editing_tab: Option<(usize, String, bool)>,
+    tab_context_menu: Option<TabContextMenu>,
     sidebar_open: bool,
     settings_open: bool,
     settings_section: SettingsSection,
@@ -699,6 +718,7 @@ impl SackTerminalApp {
             tabs: Vec::new(),
             active_tab: 0,
             editing_tab: None,
+            tab_context_menu: None,
             sidebar_open: true,
             settings_open: false,
             settings_section: SettingsSection::Theme,
@@ -858,17 +878,115 @@ impl SackTerminalApp {
             }
             tab.close_all_sessions();
             self.editing_tab = None;
+            self.tab_context_menu = None;
             if self.tabs.is_empty() {
                 let (rows, cols) = self.last_canvas_size;
                 if let Err(err) = self.spawn_tab(ctx, rows, cols) {
                     self.last_error = Some(err.to_string());
                 }
                 self.active_tab = 0;
+            } else if index < self.active_tab {
+                self.active_tab -= 1;
             } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
             ctx.request_repaint();
         }
+    }
+
+    fn duplicate_tab(&mut self, ctx: &Context, source_idx: usize) -> Result<()> {
+        let Some(source) = self.tabs.get(source_idx) else {
+            return Ok(());
+        };
+        if source.is_usage() {
+            return Ok(());
+        }
+        let (rows, cols) = self.last_canvas_size;
+        let num = self.next_session_num;
+        self.next_session_num += 1;
+
+        let repaint_ctx = ctx.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaint_ctx.request_repaint();
+        });
+
+        let session = TerminalSession::spawn(
+            SessionId(num),
+            &self.config.default_shell,
+            &self.cwd,
+            rows,
+            cols,
+            Some(notify),
+        )?;
+
+        let pane = TerminalPane::new(PaneId(num), session, rows, cols);
+        let insert_idx = (source_idx + 1).min(self.tabs.len());
+        self.tabs.insert(insert_idx, TabEntry::new(num, pane));
+        self.active_tab = insert_idx;
+        self.editing_tab = None;
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn move_tab(&mut self, ctx: &Context, idx: usize, delta: isize) {
+        let Some(target_idx) = idx.checked_add_signed(delta) else {
+            return;
+        };
+        if idx >= self.tabs.len() || target_idx >= self.tabs.len() || idx == target_idx {
+            return;
+        }
+        self.tabs.swap(idx, target_idx);
+        if self.active_tab == idx {
+            self.active_tab = target_idx;
+        } else if self.active_tab == target_idx {
+            self.active_tab = idx;
+        }
+        self.editing_tab = None;
+        ctx.request_repaint();
+    }
+
+    fn close_other_tabs(&mut self, ctx: &Context, keep_idx: usize) {
+        let Some(keep_num) = self.tabs.get(keep_idx).map(|t| t.num) else {
+            return;
+        };
+        for i in (0..self.tabs.len()).rev() {
+            if i == keep_idx {
+                continue;
+            }
+            let mut tab = self.tabs.remove(i);
+            for pane_id in tab.all_pane_ids() {
+                self.usage_tracker.on_pane_closed(pane_id);
+            }
+            tab.close_all_sessions();
+        }
+        self.editing_tab = None;
+        self.tab_context_menu = None;
+        self.active_tab = self
+            .tabs
+            .iter()
+            .position(|t| t.num == keep_num)
+            .unwrap_or(0);
+        ctx.request_repaint();
+    }
+
+    fn close_tabs_to_right(&mut self, ctx: &Context, pivot_idx: usize) {
+        if pivot_idx + 1 >= self.tabs.len() {
+            return;
+        }
+        let active_num = self.tabs.get(self.active_tab).map(|t| t.num);
+        for i in (pivot_idx + 1..self.tabs.len()).rev() {
+            let mut tab = self.tabs.remove(i);
+            for pane_id in tab.all_pane_ids() {
+                self.usage_tracker.on_pane_closed(pane_id);
+            }
+            tab.close_all_sessions();
+        }
+        self.editing_tab = None;
+        self.tab_context_menu = None;
+        self.active_tab = active_num
+            .and_then(|num| self.tabs.iter().position(|t| t.num == num))
+            .unwrap_or_else(|| pivot_idx.min(self.tabs.len().saturating_sub(1)));
+        ctx.request_repaint();
     }
 
     fn close_pane_or_tab(&mut self, ctx: &Context, tab_idx: usize, pane_id: PaneId) {
@@ -1221,6 +1339,16 @@ impl SackTerminalApp {
 
     fn handle_keyboard_input(&mut self, ctx: &Context) {
         if self.editing_tab.is_some() {
+            return;
+        }
+
+        if self.tab_context_menu.is_some() {
+            let esc_pressed =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if esc_pressed {
+                self.tab_context_menu = None;
+                ctx.request_repaint();
+            }
             return;
         }
 
@@ -2307,6 +2435,7 @@ impl SackTerminalApp {
 
         let mut tab_to_activate: Option<usize> = None;
         let mut tab_to_close: Option<usize> = None;
+        let mut tab_to_open_menu: Option<(usize, Pos2)> = None;
         let mut tab_to_start_edit: Option<(usize, String)> = None;
         let mut commit_edit: Option<(usize, String)> = None;
         let mut cancel_edit = false;
@@ -2363,7 +2492,12 @@ impl SackTerminalApp {
             let close_id = ui.make_persistent_id(("tab_close", tab.num));
             let close_resp = ui.interact(close_btn_rect, close_id, Sense::click());
 
-            if close_resp.clicked() {
+            if tab_resp.secondary_clicked() || close_resp.secondary_clicked() {
+                let pos = ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .unwrap_or_else(|| Pos2::new(tab_rect.min.x, tab_rect.max.y));
+                tab_to_open_menu = Some((idx, pos));
+            } else if close_resp.clicked() {
                 tab_to_close = Some(idx);
             } else if tab_resp.double_clicked() && !tab.is_usage() {
                 tab_to_activate = Some(idx);
@@ -2733,6 +2867,7 @@ impl SackTerminalApp {
         }
         if toggle_settings {
             self.settings_open = !self.settings_open;
+            self.tab_context_menu = None;
             self.listening_shortcut = None;
             self.shortcut_notice = None;
             ctx.request_repaint();
@@ -2744,11 +2879,310 @@ impl SackTerminalApp {
             }
         }
 
-        if let Some(idx) = tab_to_close {
+        if let Some((idx, pos)) = tab_to_open_menu {
+            self.editing_tab = None;
+            self.tab_context_menu = Some(TabContextMenu {
+                tab_idx: idx,
+                pos,
+                just_opened: true,
+            });
+            ctx.request_repaint();
+        } else if let Some(idx) = tab_to_close {
             self.close_tab(ctx, idx);
         } else if let Some(idx) = tab_to_activate {
             self.active_tab = idx;
             ctx.request_repaint();
+        }
+    }
+
+    fn render_tab_context_menu(&mut self, ctx: &Context, bounds: Rect, colors: &UiColors) {
+        let Some(menu_state) = self.tab_context_menu.as_mut() else {
+            return;
+        };
+        let tab_idx = menu_state.tab_idx;
+        let raw_pos = menu_state.pos;
+        let just_opened = menu_state.just_opened;
+        menu_state.just_opened = false;
+
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            self.tab_context_menu = None;
+            return;
+        };
+
+        let is_usage = tab.is_usage();
+        let tab_count = self.tabs.len();
+        let can_move_left = tab_idx > 0;
+        let can_move_right = tab_idx + 1 < tab_count;
+        let can_close_others = tab_count > 1;
+        let can_close_right = tab_idx + 1 < tab_count;
+
+        let split_v_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::SplitVertical)
+            .display_label();
+        let split_h_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::SplitHorizontal)
+            .display_label();
+        let close_kb = self
+            .config
+            .keybindings
+            .get(ShortcutAction::CloseTab)
+            .display_label();
+
+        struct MenuRow<'a> {
+            label: &'a str,
+            shortcut: Option<&'a str>,
+            enabled: bool,
+            action: TabContextAction,
+        }
+
+        let mut sections: Vec<Vec<MenuRow<'_>>> = Vec::new();
+        if !is_usage {
+            sections.push(vec![
+                MenuRow {
+                    label: "Split Right",
+                    shortcut: Some(&split_v_kb),
+                    enabled: true,
+                    action: TabContextAction::SplitRight,
+                },
+                MenuRow {
+                    label: "Split Down",
+                    shortcut: Some(&split_h_kb),
+                    enabled: true,
+                    action: TabContextAction::SplitDown,
+                },
+            ]);
+        }
+
+        let mut manage_rows = Vec::new();
+        if !is_usage {
+            manage_rows.push(MenuRow {
+                label: "Duplicate Tab",
+                shortcut: None,
+                enabled: true,
+                action: TabContextAction::Duplicate,
+            });
+        }
+        manage_rows.push(MenuRow {
+            label: "Move Left",
+            shortcut: None,
+            enabled: can_move_left,
+            action: TabContextAction::MoveLeft,
+        });
+        manage_rows.push(MenuRow {
+            label: "Move Right",
+            shortcut: None,
+            enabled: can_move_right,
+            action: TabContextAction::MoveRight,
+        });
+        sections.push(manage_rows);
+
+        sections.push(vec![
+            MenuRow {
+                label: "Close Tab",
+                shortcut: Some(&close_kb),
+                enabled: true,
+                action: TabContextAction::Close,
+            },
+            MenuRow {
+                label: "Close Other Tabs",
+                shortcut: None,
+                enabled: can_close_others,
+                action: TabContextAction::CloseOthers,
+            },
+            MenuRow {
+                label: "Close Tabs to the Right",
+                shortcut: None,
+                enabled: can_close_right,
+                action: TabContextAction::CloseToRight,
+            },
+        ]);
+
+        let menu_w = 236.0_f32;
+        let pad_x = 6.0_f32;
+        let pad_y = 6.0_f32;
+        let row_h = 26.0_f32;
+        let divider_h = 9.0_f32;
+
+        let total_rows: usize = sections.iter().map(Vec::len).sum();
+        let divider_count = sections.len().saturating_sub(1);
+        let menu_h = pad_y * 2.0
+            + (total_rows as f32) * row_h
+            + (divider_count as f32) * divider_h;
+
+        let min_x = bounds.min.x + 6.0;
+        let min_y = bounds.min.y + 6.0;
+        let max_x = (bounds.max.x - menu_w - 6.0).max(min_x);
+        let max_y = (bounds.max.y - menu_h - 6.0).max(min_y);
+        let menu_pos = Pos2::new(raw_pos.x.clamp(min_x, max_x), raw_pos.y.clamp(min_y, max_y));
+
+        let menu_bg = Color32::from_rgb(
+            colors.terminal_bg.r().saturating_add(4),
+            colors.terminal_bg.g().saturating_add(5),
+            colors.terminal_bg.b().saturating_add(6),
+        );
+        let row_hover_bg = Color32::from_rgb(
+            menu_bg.r().saturating_add(12),
+            menu_bg.g().saturating_add(14),
+            menu_bg.b().saturating_add(16),
+        );
+        let disabled_text = colors.muted_text.gamma_multiply(0.45);
+        let label_font = FontId::new(11.5, FontFamily::Monospace);
+        let shortcut_font = FontId::new(10.5, FontFamily::Monospace);
+
+        let mut triggered_action: Option<TabContextAction> = None;
+        let mut menu_rect = Rect::from_min_size(menu_pos, Vec2::new(menu_w, menu_h));
+
+        let area_frame = egui::Frame {
+            fill: menu_bg,
+            stroke: Stroke::new(1.0_f32, colors.border),
+            corner_radius: egui::CornerRadius::same(6),
+            inner_margin: Margin::same(0),
+            outer_margin: Margin::same(0),
+            shadow: egui::Shadow::NONE,
+        };
+
+        egui::Area::new(egui::Id::new("tab_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                area_frame.show(ui, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(menu_w, menu_h), Sense::hover());
+                    menu_rect = rect;
+                    let painter = ui.painter_at(rect);
+                    let mut y = rect.min.y + pad_y;
+
+                    for (sec_idx, section) in sections.iter().enumerate() {
+                        if sec_idx > 0 {
+                            let line_y = y + (divider_h * 0.5).floor() + 0.5;
+                            painter.line_segment(
+                                [
+                                    Pos2::new(rect.min.x + 1.0, line_y),
+                                    Pos2::new(rect.max.x - 1.0, line_y),
+                                ],
+                                Stroke::new(1.0_f32, colors.border),
+                            );
+                            y += divider_h;
+                        }
+
+                        for (row_idx, row) in section.iter().enumerate() {
+                            let row_rect = Rect::from_min_size(
+                                Pos2::new(rect.min.x + pad_x, y),
+                                Vec2::new(menu_w - pad_x * 2.0, row_h),
+                            );
+                            let resp = ui.interact(
+                                row_rect,
+                                ui.make_persistent_id(("tab_ctx_row", sec_idx, row_idx)),
+                                if row.enabled {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+
+                            if row.enabled && resp.hovered() {
+                                painter.rect_filled(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    row_hover_bg,
+                                );
+                                ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                            }
+
+                            let text_color = if row.enabled {
+                                colors.header_text
+                            } else {
+                                disabled_text
+                            };
+                            painter.text(
+                                Pos2::new(row_rect.min.x + 8.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                row.label,
+                                label_font.clone(),
+                                text_color,
+                            );
+
+                            if let Some(shortcut) = row.shortcut {
+                                painter.text(
+                                    Pos2::new(row_rect.max.x - 8.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    shortcut,
+                                    shortcut_font.clone(),
+                                    if row.enabled {
+                                        colors.muted_text
+                                    } else {
+                                        disabled_text
+                                    },
+                                );
+                            }
+
+                            if row.enabled && resp.clicked() {
+                                triggered_action = Some(row.action);
+                            }
+
+                            y += row_h;
+                        }
+                    }
+                });
+            });
+
+        if let Some(action) = triggered_action {
+            self.tab_context_menu = None;
+            match action {
+                TabContextAction::SplitRight => {
+                    self.active_tab = tab_idx;
+                    if let Err(err) = self.split_active_pane(ctx, SplitDirection::Vertical) {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                TabContextAction::SplitDown => {
+                    self.active_tab = tab_idx;
+                    if let Err(err) = self.split_active_pane(ctx, SplitDirection::Horizontal) {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                TabContextAction::Duplicate => {
+                    if let Err(err) = self.duplicate_tab(ctx, tab_idx) {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                TabContextAction::MoveLeft => {
+                    self.move_tab(ctx, tab_idx, -1);
+                }
+                TabContextAction::MoveRight => {
+                    self.move_tab(ctx, tab_idx, 1);
+                }
+                TabContextAction::Close => {
+                    self.close_tab(ctx, tab_idx);
+                }
+                TabContextAction::CloseOthers => {
+                    self.close_other_tabs(ctx, tab_idx);
+                }
+                TabContextAction::CloseToRight => {
+                    self.close_tabs_to_right(ctx, tab_idx);
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        if !just_opened {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|p| !menu_rect.contains(p))
+                        .unwrap_or(true)
+            });
+            if clicked_outside {
+                self.tab_context_menu = None;
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -4088,6 +4522,8 @@ impl eframe::App for SackTerminalApp {
             ..Default::default()
         };
 
+        let mut menu_bounds = Rect::NOTHING;
+
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
@@ -4098,6 +4534,7 @@ impl eframe::App for SackTerminalApp {
                 } else {
                     outer_rect.shrink(1.0)
                 };
+                menu_bounds = full_rect;
 
                 let sidebar_width = if self.sidebar_open {
                     AppConfig::clamp_sidebar_width(self.config.sidebar_width)
@@ -4142,6 +4579,11 @@ impl eframe::App for SackTerminalApp {
                     Self::handle_window_resize_borders(ctx, outer_rect);
                 }
             });
+
+        if self.tab_context_menu.is_some() {
+            let latest_colors = self.cached_colors;
+            self.render_tab_context_menu(ctx, menu_bounds, &latest_colors);
+        }
     }
 }
 
