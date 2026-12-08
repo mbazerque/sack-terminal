@@ -4416,11 +4416,9 @@ impl SackTerminalApp {
         let mut pane_rects = Vec::new();
         root_pane.compute_layout(canvas_rect, &mut pane_rects);
 
-        let is_split = pane_rects.len() > 1;
         let focused_id = *focused_pane_id;
         let mut set_focused_pane: Option<PaneId> = None;
         let mut open_pane_menu: Option<(PaneId, Pos2)> = None;
-        let mut close_pane_target: Option<PaneId> = None;
         let mut font_zoom_delta: Option<f32> = None;
 
         for (pane_id, p_rect) in pane_rects {
@@ -4433,7 +4431,6 @@ impl SackTerminalApp {
                         p_rect,
                         pane,
                         is_focused,
-                        is_split,
                         colors,
                         &self.config.theme,
                         &font_id,
@@ -4441,7 +4438,6 @@ impl SackTerminalApp {
                         line_height,
                         &mut set_focused_pane,
                         &mut open_pane_menu,
-                        &mut close_pane_target,
                         &mut font_zoom_delta,
                         &mut self.last_error,
                         &mut self.last_canvas_size,
@@ -4458,9 +4454,7 @@ impl SackTerminalApp {
             ctx.request_repaint();
         }
 
-        if let Some(pane_to_close) = close_pane_target {
-            self.close_pane_or_tab(ctx, self.active_tab, pane_to_close);
-        } else if let Some((menu_pane_id, menu_pos)) = open_pane_menu {
+        if let Some((menu_pane_id, menu_pos)) = open_pane_menu {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.set_focused_pane_id(menu_pane_id);
             }
@@ -4488,7 +4482,6 @@ impl SackTerminalApp {
         pane_rect: Rect,
         pane: &mut TerminalPane,
         is_focused: bool,
-        is_split: bool,
         colors: &UiColors,
         palette: &ThemePalette,
         font_id: &FontId,
@@ -4496,45 +4489,12 @@ impl SackTerminalApp {
         line_height: f32,
         set_focused_pane: &mut Option<PaneId>,
         open_pane_menu: &mut Option<(PaneId, Pos2)>,
-        close_pane_target: &mut Option<PaneId>,
         font_zoom_delta: &mut Option<f32>,
         last_error: &mut Option<String>,
         last_canvas_size: &mut (u16, u16),
     ) {
         let painter = ui.painter_at(pane_rect);
         painter.rect_filled(pane_rect, 0.0, colors.terminal_bg);
-
-        let pointer_in_pane = is_split
-            && ctx
-                .input(|i| i.pointer.hover_pos())
-                .map(|pos| pane_rect.contains(pos))
-                .unwrap_or(false);
-        let hover_close_btn = if pointer_in_pane {
-            let btn_size = 18.0_f32;
-            let margin = 6.0_f32;
-            let close_rect = Rect::from_min_size(
-                Pos2::new(
-                    pane_rect.max.x - margin - btn_size,
-                    pane_rect.min.y + margin,
-                ),
-                Vec2::new(btn_size, btn_size),
-            );
-            let close_resp = ui.interact(
-                close_rect,
-                ui.make_persistent_id(("pane_hover_close", pane.id.0)),
-                Sense::click(),
-            );
-            if close_resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if close_resp.clicked() {
-                *close_pane_target = Some(pane.id);
-            }
-            Some((close_rect, close_resp.hovered()))
-        } else {
-            None
-        };
-        let over_close_btn = hover_close_btn.map(|(_, hovered)| hovered).unwrap_or(false);
 
         let content_id = ui.make_persistent_id(("pane_content_body", pane.id.0));
         let content_resp = ui.interact(pane_rect, content_id, Sense::click_and_drag());
@@ -4651,8 +4611,7 @@ impl SackTerminalApp {
             GridPos::new(abs_row, vis_col)
         };
 
-        let primary_pressed_here = !over_close_btn
-            && content_resp.hovered()
+        let primary_pressed_here = content_resp.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         if primary_pressed_here {
             *set_focused_pane = Some(pane.id);
@@ -4662,7 +4621,7 @@ impl SackTerminalApp {
             }
         }
 
-        if !over_close_btn && content_resp.dragged_by(egui::PointerButton::Primary) {
+        if content_resp.dragged_by(egui::PointerButton::Primary) {
             *set_focused_pane = Some(pane.id);
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                 let current_pos = screen_to_grid_pos(pos);
@@ -4670,7 +4629,7 @@ impl SackTerminalApp {
                 pane.selection = Some((origin, current_pos));
                 ctx.request_repaint();
             }
-        } else if !over_close_btn && content_resp.clicked_by(egui::PointerButton::Primary) {
+        } else if content_resp.clicked_by(egui::PointerButton::Primary) {
             *set_focused_pane = Some(pane.id);
             pane.selection = None;
             pane.drag_origin = None;
@@ -4943,10 +4902,9 @@ impl SackTerminalApp {
                     .size()
             });
             let badge_padding = Vec2::new(8.0, 3.0);
-            let badge_right_offset = if is_split { 30.0 } else { 12.0 };
             let badge_rect = Rect::from_min_size(
                 Pos2::new(
-                    pane_rect.max.x - text_size.x - badge_padding.x * 2.0 - badge_right_offset,
+                    pane_rect.max.x - text_size.x - badge_padding.x * 2.0 - 12.0,
                     pane_rect.min.y + 6.0,
                 ),
                 text_size + badge_padding * 2.0,
@@ -4974,28 +4932,6 @@ impl SackTerminalApp {
                 badge_text,
                 badge_font,
                 colors.accent,
-            );
-        }
-
-        if let Some((close_rect, close_hovered)) = hover_close_btn {
-            if close_hovered {
-                painter.rect_filled(close_rect, 3.0, colors.row_hover_bg);
-            }
-            let icon_color = if close_hovered {
-                colors.header_text
-            } else {
-                colors.muted_text
-            };
-            let c = close_rect.center();
-            let d = 3.2_f32;
-            let stroke = Stroke::new(1.2, icon_color);
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-                stroke,
             );
         }
     }
