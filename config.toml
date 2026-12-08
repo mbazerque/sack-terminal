@@ -103,3 +103,9 @@ ctrl = true
 shift = true
 alt = false
 key = "U"
+
+[keybindings.toggle_sidebar]
+ctrl = true
+shift = false
+alt = false
+key = "B"

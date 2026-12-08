@@ -652,6 +652,7 @@ pub struct SackTerminalApp {
     tabs: Vec<TabEntry>,
     active_tab: usize,
     editing_tab: Option<(usize, String, bool)>,
+    sidebar_open: bool,
     settings_open: bool,
     settings_section: SettingsSection,
     listening_shortcut: Option<ShortcutAction>,
@@ -698,6 +699,7 @@ impl SackTerminalApp {
             tabs: Vec::new(),
             active_tab: 0,
             editing_tab: None,
+            sidebar_open: true,
             settings_open: false,
             settings_section: SettingsSection::Theme,
             listening_shortcut: None,
@@ -1323,6 +1325,7 @@ impl SackTerminalApp {
 
         let mut open_settings_requested = false;
         let mut open_usage_requested = false;
+        let mut toggle_sidebar_requested = false;
         let mut spawn_requested = false;
         let mut split_vert_requested = false;
         let mut split_horiz_requested = false;
@@ -1356,6 +1359,11 @@ impl SackTerminalApp {
 
             if Self::consume_configured_keybinding(input, &kb_cfg.open_usage, false) {
                 open_usage_requested = true;
+                return;
+            }
+
+            if Self::consume_configured_keybinding(input, &kb_cfg.toggle_sidebar, false) {
+                toggle_sidebar_requested = true;
                 return;
             }
 
@@ -1589,6 +1597,12 @@ impl SackTerminalApp {
 
         if open_usage_requested {
             self.open_or_focus_usage_tab(ctx);
+            return;
+        }
+
+        if toggle_sidebar_requested {
+            self.sidebar_open = !self.sidebar_open;
+            ctx.request_repaint();
             return;
         }
 
@@ -2204,27 +2218,75 @@ impl SackTerminalApp {
         painter.rect_filled(rect, 0.0, colors.sidebar_bg);
         let h = rect.height();
 
-        // 1. Izquierda (Identidad SACK limpia sin divisor vertical interno)
-        let brand_rect = Rect::from_min_size(rect.min, Vec2::new(sidebar_width, h));
-        let brand_id = ui.make_persistent_id("titlebar_sack_brand_drag");
-        let brand_resp = ui.interact(brand_rect, brand_id, Sense::click_and_drag());
-
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        if brand_resp.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        if brand_resp.double_clicked() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+
+        let toggle_btn_w = 34.0;
+        let toggle_rect = Rect::from_min_size(rect.min, Vec2::new(toggle_btn_w, h));
+        let toggle_resp = ui.interact(
+            toggle_rect,
+            ui.make_persistent_id("titlebar_sidebar_toggle_btn"),
+            Sense::click(),
+        );
+        if toggle_resp.hovered() {
+            let hover_rect = toggle_rect.shrink2(Vec2::new(4.0, 5.0));
+            painter.rect_filled(hover_rect, 3.0, colors.row_hover_bg);
+            painter.rect_stroke(
+                hover_rect,
+                3.0,
+                Stroke::new(1.0_f32, colors.border),
+                egui::StrokeKind::Inside,
+            );
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
         }
 
-        // Texto limpio SACK con padding horizontal cómodo, sin cajas ni bordes alrededor
-        painter.text(
-            Pos2::new(brand_rect.min.x + 14.0, brand_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "SACK",
-            FontId::new(11.5, FontFamily::Monospace),
-            colors.muted_text,
+        let icon_color = if toggle_resp.hovered() {
+            colors.header_text
+        } else {
+            colors.muted_text
+        };
+        let icon_rect = Rect::from_center_size(toggle_rect.center(), Vec2::new(14.0, 11.0));
+        let divider_x = icon_rect.min.x + 4.5;
+        if self.sidebar_open {
+            let sidebar_slice = Rect::from_min_max(
+                Pos2::new(icon_rect.min.x + 0.5, icon_rect.min.y + 0.5),
+                Pos2::new(divider_x, icon_rect.max.y - 0.5),
+            );
+            painter.rect_filled(sidebar_slice, 1.0, icon_color.gamma_multiply(0.35));
+        }
+        painter.rect_stroke(
+            icon_rect,
+            1.5,
+            Stroke::new(1.0_f32, icon_color),
+            egui::StrokeKind::Inside,
         );
+        painter.line_segment(
+            [
+                Pos2::new(divider_x, icon_rect.min.y + 0.5),
+                Pos2::new(divider_x, icon_rect.max.y - 0.5),
+            ],
+            Stroke::new(1.0_f32, icon_color),
+        );
+
+        let tabs_start_x = if self.sidebar_open {
+            rect.min.x + sidebar_width + 1.0
+        } else {
+            toggle_rect.max.x + 4.0
+        };
+
+        if self.sidebar_open && tabs_start_x > toggle_rect.max.x {
+            let left_drag_rect = Rect::from_min_max(
+                Pos2::new(toggle_rect.max.x, rect.min.y),
+                Pos2::new(tabs_start_x, rect.max.y),
+            );
+            let left_drag_id = ui.make_persistent_id("titlebar_left_drag_zone");
+            let left_drag_resp = ui.interact(left_drag_rect, left_drag_id, Sense::click_and_drag());
+            if left_drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if left_drag_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+        }
 
         // Cálculo de zonas derechas (Controles de ventana + Botón discreto de Settings)
         let win_btn_w = 38.0;
@@ -2234,8 +2296,7 @@ impl SackTerminalApp {
         let settings_btn_w = 36.0;
         let settings_start_x = win_controls_start_x - settings_btn_w - 4.0;
 
-        // 2. Centro-izquierda (Pestañas estilo Chrome y botón '+'), respetando x >= sidebar_width + 1.0
-        let mut x_cursor = rect.min.x + sidebar_width + 1.0;
+        let mut x_cursor = tabs_start_x;
         let plus_btn_w = 30.0;
         let min_drag_gap = 28.0;
         let avail_tabs_width =
@@ -2250,6 +2311,7 @@ impl SackTerminalApp {
         let mut commit_edit: Option<(usize, String)> = None;
         let mut cancel_edit = false;
         let mut toggle_settings = false;
+        let toggle_sidebar = toggle_resp.clicked();
         let mut active_tab_span: Option<(f32, f32)> = None;
 
         let tab_top_pad = 5.0;
@@ -2276,7 +2338,7 @@ impl SackTerminalApp {
             });
 
             let is_active = idx == self.active_tab;
-            let tab_min_x = x_cursor.max(rect.min.x + sidebar_width + 1.0);
+            let tab_min_x = x_cursor.max(tabs_start_x);
             let tab_rect = Rect::from_min_max(
                 Pos2::new(tab_min_x, rect.min.y + tab_top_pad),
                 Pos2::new(tab_min_x + tab_width, rect.max.y),
@@ -2665,6 +2727,10 @@ impl SackTerminalApp {
             );
         }
 
+        if toggle_sidebar {
+            self.sidebar_open = !self.sidebar_open;
+            ctx.request_repaint();
+        }
         if toggle_settings {
             self.settings_open = !self.settings_open;
             self.listening_shortcut = None;
@@ -4033,8 +4099,12 @@ impl eframe::App for SackTerminalApp {
                     outer_rect.shrink(1.0)
                 };
 
-                let sidebar_width = AppConfig::clamp_sidebar_width(self.config.sidebar_width)
-                    .min((full_rect.width() - 120.0).max(MIN_SIDEBAR_WIDTH));
+                let sidebar_width = if self.sidebar_open {
+                    AppConfig::clamp_sidebar_width(self.config.sidebar_width)
+                        .min((full_rect.width() - 120.0).max(MIN_SIDEBAR_WIDTH))
+                } else {
+                    0.0
+                };
 
                 let titlebar_rect = Rect::from_min_size(
                     full_rect.min,
@@ -4042,10 +4112,6 @@ impl eframe::App for SackTerminalApp {
                 );
                 let body_top = full_rect.min.y + TITLEBAR_HEIGHT;
 
-                let sidebar_rect = Rect::from_min_max(
-                    Pos2::new(full_rect.min.x, body_top),
-                    Pos2::new(full_rect.min.x + sidebar_width, full_rect.max.y),
-                );
                 let canvas_rect = Rect::from_min_max(
                     Pos2::new(full_rect.min.x + sidebar_width, body_top),
                     full_rect.max,
@@ -4053,7 +4119,13 @@ impl eframe::App for SackTerminalApp {
 
                 self.render_title_bar(ui, ctx, titlebar_rect, sidebar_width, &colors);
                 self.render_terminal_canvas(ui, ctx, canvas_rect, &colors);
-                self.render_sidebar(ui, ctx, sidebar_rect, &colors);
+                if self.sidebar_open {
+                    let sidebar_rect = Rect::from_min_max(
+                        Pos2::new(full_rect.min.x, body_top),
+                        Pos2::new(full_rect.min.x + sidebar_width, full_rect.max.y),
+                    );
+                    self.render_sidebar(ui, ctx, sidebar_rect, &colors);
+                }
 
                 if self.settings_open {
                     let latest_colors = self.cached_colors;

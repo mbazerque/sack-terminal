@@ -349,6 +349,7 @@ pub enum ShortcutAction {
     ZoomReset,
     OpenSettings,
     OpenUsage,
+    ToggleSidebar,
 }
 
 impl ShortcutAction {
@@ -366,6 +367,7 @@ impl ShortcutAction {
             Self::ZoomReset,
             Self::OpenSettings,
             Self::OpenUsage,
+            Self::ToggleSidebar,
         ]
     }
 
@@ -383,6 +385,7 @@ impl ShortcutAction {
             Self::ZoomReset => "Restaurar zoom",
             Self::OpenSettings => "Abrir Settings",
             Self::OpenUsage => "Abrir Usage (Tokens)",
+            Self::ToggleSidebar => "Mostrar/ocultar sidebar",
         }
     }
 }
@@ -423,6 +426,9 @@ fn default_kb_open_settings() -> Keybinding {
 fn default_kb_open_usage() -> Keybinding {
     Keybinding::new(true, true, false, "U")
 }
+fn default_kb_toggle_sidebar() -> Keybinding {
+    Keybinding::new(true, false, false, "B")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeybindingsConfig {
@@ -450,6 +456,8 @@ pub struct KeybindingsConfig {
     pub open_settings: Keybinding,
     #[serde(default = "default_kb_open_usage")]
     pub open_usage: Keybinding,
+    #[serde(default = "default_kb_toggle_sidebar")]
+    pub toggle_sidebar: Keybinding,
 }
 
 impl Default for KeybindingsConfig {
@@ -467,6 +475,7 @@ impl Default for KeybindingsConfig {
             zoom_reset: default_kb_zoom_reset(),
             open_settings: default_kb_open_settings(),
             open_usage: default_kb_open_usage(),
+            toggle_sidebar: default_kb_toggle_sidebar(),
         }
     }
 }
@@ -486,6 +495,7 @@ impl KeybindingsConfig {
             ShortcutAction::ZoomReset => &self.zoom_reset,
             ShortcutAction::OpenSettings => &self.open_settings,
             ShortcutAction::OpenUsage => &self.open_usage,
+            ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
         }
     }
 
@@ -503,6 +513,7 @@ impl KeybindingsConfig {
             ShortcutAction::ZoomReset => self.zoom_reset = binding,
             ShortcutAction::OpenSettings => self.open_settings = binding,
             ShortcutAction::OpenUsage => self.open_usage = binding,
+            ShortcutAction::ToggleSidebar => self.toggle_sidebar = binding,
         }
     }
 
