@@ -436,6 +436,7 @@ enum TabKind {
 struct TabEntry {
     num: u64,
     custom_title: Option<String>,
+    pinned: bool,
     kind: TabKind,
 }
 
@@ -445,6 +446,7 @@ impl TabEntry {
         Self {
             num,
             custom_title: None,
+            pinned: false,
             kind: TabKind::Terminal {
                 root_pane: PaneNode::Leaf(initial_pane),
                 focused_pane_id,
@@ -456,6 +458,7 @@ impl TabEntry {
         Self {
             num,
             custom_title: None,
+            pinned: false,
             kind: TabKind::Usage,
         }
     }
@@ -472,11 +475,11 @@ impl TabEntry {
     }
 
     fn display_title(&self) -> String {
-        if self.is_usage() {
-            return String::from("Usage");
-        }
         if let Some(ref custom) = self.custom_title {
             return custom.clone();
+        }
+        if self.is_usage() {
+            return String::from("Usage");
         }
         let count = self.pane_count();
         let focused_agent = self
@@ -650,7 +653,9 @@ struct TabContextMenu {
 enum TabContextAction {
     SplitRight,
     SplitDown,
+    Rename,
     Duplicate,
+    TogglePin,
     MoveLeft,
     MoveRight,
     Close,
@@ -894,6 +899,44 @@ impl SackTerminalApp {
         }
     }
 
+    fn pinned_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.pinned).count()
+    }
+
+    fn start_rename_tab(&mut self, ctx: &Context, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let current_name = tab
+            .custom_title
+            .clone()
+            .unwrap_or_else(|| tab.display_title());
+        self.active_tab = idx;
+        self.editing_tab = Some((idx, current_name, true));
+        ctx.request_repaint();
+    }
+
+    fn toggle_pin_tab(&mut self, ctx: &Context, idx: usize) {
+        let Some(was_pinned) = self.tabs.get(idx).map(|t| t.pinned) else {
+            return;
+        };
+        let active_num = self.tabs.get(self.active_tab).map(|t| t.num);
+
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = !was_pinned;
+
+        let target_idx = self.pinned_tab_count();
+        self.tabs.insert(target_idx, tab);
+
+        if let Some(num) = active_num {
+            if let Some(new_active) = self.tabs.iter().position(|t| t.num == num) {
+                self.active_tab = new_active;
+            }
+        }
+        self.editing_tab = None;
+        ctx.request_repaint();
+    }
+
     fn duplicate_tab(&mut self, ctx: &Context, source_idx: usize) -> Result<()> {
         let Some(source) = self.tabs.get(source_idx) else {
             return Ok(());
@@ -901,6 +944,7 @@ impl SackTerminalApp {
         if source.is_usage() {
             return Ok(());
         }
+        let source_pinned = source.pinned;
         let (rows, cols) = self.last_canvas_size;
         let num = self.next_session_num;
         self.next_session_num += 1;
@@ -920,7 +964,11 @@ impl SackTerminalApp {
         )?;
 
         let pane = TerminalPane::new(PaneId(num), session, rows, cols);
-        let insert_idx = (source_idx + 1).min(self.tabs.len());
+        let insert_idx = if source_pinned {
+            self.pinned_tab_count()
+        } else {
+            (source_idx + 1).min(self.tabs.len())
+        };
         self.tabs.insert(insert_idx, TabEntry::new(num, pane));
         self.active_tab = insert_idx;
         self.editing_tab = None;
@@ -933,6 +981,9 @@ impl SackTerminalApp {
             return;
         };
         if idx >= self.tabs.len() || target_idx >= self.tabs.len() || idx == target_idx {
+            return;
+        }
+        if self.tabs[idx].pinned != self.tabs[target_idx].pinned {
             return;
         }
         self.tabs.swap(idx, target_idx);
@@ -950,7 +1001,7 @@ impl SackTerminalApp {
             return;
         };
         for i in (0..self.tabs.len()).rev() {
-            if i == keep_idx {
+            if i == keep_idx || self.tabs[i].pinned {
                 continue;
             }
             let mut tab = self.tabs.remove(i);
@@ -975,6 +1026,9 @@ impl SackTerminalApp {
         }
         let active_num = self.tabs.get(self.active_tab).map(|t| t.num);
         for i in (pivot_idx + 1..self.tabs.len()).rev() {
+            if self.tabs[i].pinned {
+                continue;
+            }
             let mut tab = self.tabs.remove(i);
             for pane_id in tab.all_pane_ids() {
                 self.usage_tracker.on_pane_closed(pane_id);
@@ -2429,8 +2483,36 @@ impl SackTerminalApp {
         let min_drag_gap = 28.0;
         let avail_tabs_width =
             (settings_start_x - x_cursor - plus_btn_w - min_drag_gap).max(72.0);
-        let tab_count = (self.tabs.len().max(1)) as f32;
-        let tab_width = (avail_tabs_width / tab_count).clamp(72.0, 165.0);
+        let editing_idx = self.editing_tab.as_ref().map(|(idx, _, _)| *idx);
+        let pinned_total = self.pinned_tab_count();
+        let mut compact_pinned_count = 0usize;
+        let mut regular_count = 0usize;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if tab.pinned && editing_idx != Some(idx) {
+                compact_pinned_count += 1;
+            } else {
+                regular_count += 1;
+            }
+        }
+        let desired_pinned_w = 78.0_f32;
+        let max_pinned_total = if regular_count > 0 {
+            (avail_tabs_width - (regular_count as f32) * 72.0)
+                .max((compact_pinned_count as f32) * 48.0)
+        } else {
+            avail_tabs_width
+        };
+        let pinned_tab_width = if compact_pinned_count > 0 {
+            (max_pinned_total / compact_pinned_count as f32).clamp(48.0, desired_pinned_w)
+        } else {
+            desired_pinned_w
+        };
+        let used_by_pinned = pinned_tab_width * (compact_pinned_count as f32);
+        let regular_tab_width = if regular_count > 0 {
+            ((avail_tabs_width - used_by_pinned).max(72.0) / regular_count as f32)
+                .clamp(72.0, 165.0)
+        } else {
+            165.0
+        };
         let font_id = FontId::new(12.0, FontFamily::Monospace);
 
         let mut tab_to_activate: Option<usize> = None;
@@ -2452,6 +2534,7 @@ impl SackTerminalApp {
         };
 
         let now = Instant::now();
+        let total_tabs = self.tabs.len();
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let tracker = &mut self.usage_tracker;
             tab.for_each_pane_mut(&mut |pane| {
@@ -2467,20 +2550,31 @@ impl SackTerminalApp {
             });
 
             let is_active = idx == self.active_tab;
+            let is_editing_this = editing_idx == Some(idx);
+            let show_close_btn = !tab.pinned;
+            let this_tab_width = if tab.pinned && !is_editing_this {
+                pinned_tab_width
+            } else {
+                regular_tab_width
+            };
             let tab_min_x = x_cursor.max(tabs_start_x);
             let tab_rect = Rect::from_min_max(
                 Pos2::new(tab_min_x, rect.min.y + tab_top_pad),
-                Pos2::new(tab_min_x + tab_width, rect.max.y),
+                Pos2::new(tab_min_x + this_tab_width, rect.max.y),
             );
             if is_active {
                 active_tab_span = Some((tab_rect.min.x, tab_rect.max.x));
             }
 
             let close_width = 24.0;
-            let tab_body_rect = Rect::from_min_size(
-                tab_rect.min,
-                Vec2::new(tab_width - close_width, tab_rect.height()),
-            );
+            let tab_body_rect = if show_close_btn {
+                Rect::from_min_size(
+                    tab_rect.min,
+                    Vec2::new(this_tab_width - close_width, tab_rect.height()),
+                )
+            } else {
+                tab_rect
+            };
             let close_btn_rect = Rect::from_min_size(
                 Pos2::new(tab_rect.max.x - close_width, tab_rect.min.y),
                 Vec2::new(close_width, tab_rect.height()),
@@ -2489,17 +2583,27 @@ impl SackTerminalApp {
             let tab_id = ui.make_persistent_id(("tab_select", tab.num));
             let tab_resp = ui.interact(tab_body_rect, tab_id, Sense::click());
 
-            let close_id = ui.make_persistent_id(("tab_close", tab.num));
-            let close_resp = ui.interact(close_btn_rect, close_id, Sense::click());
+            let close_resp = if show_close_btn {
+                let close_id = ui.make_persistent_id(("tab_close", tab.num));
+                Some(ui.interact(close_btn_rect, close_id, Sense::click()))
+            } else {
+                None
+            };
+            let close_hovered = close_resp.as_ref().map(|r| r.hovered()).unwrap_or(false);
+            let close_clicked = close_resp.as_ref().map(|r| r.clicked()).unwrap_or(false);
+            let close_secondary_clicked = close_resp
+                .as_ref()
+                .map(|r| r.secondary_clicked())
+                .unwrap_or(false);
 
-            if tab_resp.secondary_clicked() || close_resp.secondary_clicked() {
+            if tab_resp.secondary_clicked() || close_secondary_clicked {
                 let pos = ctx
                     .input(|i| i.pointer.interact_pos())
                     .unwrap_or_else(|| Pos2::new(tab_rect.min.x, tab_rect.max.y));
                 tab_to_open_menu = Some((idx, pos));
-            } else if close_resp.clicked() {
+            } else if close_clicked {
                 tab_to_close = Some(idx);
-            } else if tab_resp.double_clicked() && !tab.is_usage() {
+            } else if !is_editing_this && tab_resp.double_clicked() {
                 tab_to_activate = Some(idx);
                 let current_name = tab
                     .custom_title
@@ -2510,14 +2614,14 @@ impl SackTerminalApp {
                 tab_to_activate = Some(idx);
             }
 
-            if close_resp.hovered() {
+            if close_hovered {
                 ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
             }
 
             let tab_painter = ui.painter_at(tab_rect);
             if is_active {
                 tab_painter.rect_filled(tab_rect, tab_top_rounding, colors.terminal_bg);
-            } else if tab_resp.hovered() || close_resp.hovered() {
+            } else if tab_resp.hovered() || close_hovered {
                 tab_painter.rect_filled(tab_rect, tab_top_rounding, colors.row_hover_bg);
             }
 
@@ -2536,23 +2640,28 @@ impl SackTerminalApp {
                 colors.muted_text
             };
 
+            let dot_x = if tab.pinned {
+                tab_rect.min.x + 11.0
+            } else {
+                tab_rect.min.x + 12.0
+            };
             tab_painter.circle_filled(
-                Pos2::new(tab_rect.min.x + 12.0, tab_rect.center().y),
+                Pos2::new(dot_x, tab_rect.center().y),
                 3.5,
                 dot_color,
             );
 
-            let is_editing_this = self
-                .editing_tab
-                .as_ref()
-                .map(|(edit_idx, _, _)| *edit_idx == idx)
-                .unwrap_or(false);
+            let content_right = if show_close_btn {
+                close_btn_rect.min.x - 4.0
+            } else {
+                tab_rect.max.x - 6.0
+            };
 
             if is_editing_this {
                 if let Some((_, ref mut edit_buf, ref mut just_opened)) = self.editing_tab {
                     let edit_rect = Rect::from_min_max(
                         Pos2::new(tab_rect.min.x + 20.0, tab_rect.min.y + 6.0),
-                        Pos2::new(close_btn_rect.min.x - 4.0, tab_rect.max.y - 6.0),
+                        Pos2::new(content_right.max(tab_rect.min.x + 36.0), tab_rect.max.y - 6.0),
                     );
                     let mut edit_ui = ui.new_child(
                         egui::UiBuilder::new()
@@ -2565,15 +2674,24 @@ impl SackTerminalApp {
                             .frame(true)
                             .desired_width(edit_rect.width()),
                     );
-                    if *just_opened {
+                    let opened_now = *just_opened;
+                    if opened_now {
                         te_resp.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, te_resp.id) {
+                            let char_count = edit_buf.chars().count();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_count),
+                            )));
+                            egui::TextEdit::store_state(ctx, te_resp.id, state);
+                        }
                         *just_opened = false;
                     }
                     let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
                     let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
                     if esc_pressed {
                         cancel_edit = true;
-                    } else if enter_pressed || te_resp.lost_focus() {
+                    } else if !opened_now && (enter_pressed || te_resp.lost_focus()) {
                         commit_edit = Some((idx, edit_buf.clone()));
                     }
                 }
@@ -2586,12 +2704,16 @@ impl SackTerminalApp {
                     colors.muted_text
                 };
 
+                let text_x = if tab.pinned {
+                    tab_rect.min.x + 20.0
+                } else {
+                    tab_rect.min.x + 22.0
+                };
                 let raw_label = tab.display_title();
-                let max_label_w =
-                    (close_btn_rect.min.x - 4.0 - (tab_rect.min.x + 22.0)).max(12.0);
+                let max_label_w = (content_right - text_x).max(12.0);
                 let label = Self::truncate_with_ellipsis(ui, &raw_label, &font_id, max_label_w);
                 tab_painter.text(
-                    Pos2::new(tab_rect.min.x + 22.0, tab_rect.center().y),
+                    Pos2::new(text_x, tab_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     label,
                     font_id.clone(),
@@ -2599,24 +2721,34 @@ impl SackTerminalApp {
                 );
             }
 
-            if close_resp.hovered() {
-                let badge_rect =
-                    Rect::from_center_size(close_btn_rect.center(), Vec2::new(18.0, 18.0));
-                tab_painter.rect_filled(badge_rect, 2.0, colors.row_hover_bg);
-            }
+            if show_close_btn {
+                if close_hovered {
+                    let badge_rect =
+                        Rect::from_center_size(close_btn_rect.center(), Vec2::new(18.0, 18.0));
+                    tab_painter.rect_filled(badge_rect, 2.0, colors.row_hover_bg);
+                }
 
-            let close_color = if close_resp.hovered() {
-                colors.header_text
-            } else {
-                colors.muted_text
-            };
-            tab_painter.text(
-                close_btn_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "×",
-                FontId::new(13.0, FontFamily::Monospace),
-                close_color,
-            );
+                let close_color = if close_hovered {
+                    colors.header_text
+                } else {
+                    colors.muted_text
+                };
+                tab_painter.text(
+                    close_btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    FontId::new(13.0, FontFamily::Monospace),
+                    close_color,
+                );
+            } else if pinned_total > 0 && idx + 1 == pinned_total && pinned_total < total_tabs {
+                painter.line_segment(
+                    [
+                        Pos2::new(tab_rect.max.x - 0.5, tab_rect.min.y + 7.0),
+                        Pos2::new(tab_rect.max.x - 0.5, tab_rect.max.y - 7.0),
+                    ],
+                    Stroke::new(1.0_f32, colors.border),
+                );
+            }
 
             x_cursor = tab_rect.max.x;
         }
@@ -2910,11 +3042,29 @@ impl SackTerminalApp {
         };
 
         let is_usage = tab.is_usage();
+        let is_pinned = tab.pinned;
         let tab_count = self.tabs.len();
-        let can_move_left = tab_idx > 0;
-        let can_move_right = tab_idx + 1 < tab_count;
-        let can_close_others = tab_count > 1;
-        let can_close_right = tab_idx + 1 < tab_count;
+        let pinned_count = self.pinned_tab_count();
+        let can_move_left = if is_pinned {
+            tab_idx > 0
+        } else {
+            tab_idx > pinned_count
+        };
+        let can_move_right = if is_pinned {
+            tab_idx + 1 < pinned_count
+        } else {
+            tab_idx + 1 < tab_count
+        };
+        let can_close_others = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != tab_idx && !t.pinned);
+        let can_close_right = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i > tab_idx && !t.pinned);
 
         let split_v_kb = self
             .config
@@ -2958,6 +3108,12 @@ impl SackTerminalApp {
         }
 
         let mut manage_rows = Vec::new();
+        manage_rows.push(MenuRow {
+            label: "Rename Tab...",
+            shortcut: None,
+            enabled: true,
+            action: TabContextAction::Rename,
+        });
         if !is_usage {
             manage_rows.push(MenuRow {
                 label: "Duplicate Tab",
@@ -2966,6 +3122,12 @@ impl SackTerminalApp {
                 action: TabContextAction::Duplicate,
             });
         }
+        manage_rows.push(MenuRow {
+            label: if is_pinned { "Unpin Tab" } else { "Pin Tab" },
+            shortcut: None,
+            enabled: true,
+            action: TabContextAction::TogglePin,
+        });
         manage_rows.push(MenuRow {
             label: "Move Left",
             shortcut: None,
@@ -3146,10 +3308,16 @@ impl SackTerminalApp {
                         self.last_error = Some(err.to_string());
                     }
                 }
+                TabContextAction::Rename => {
+                    self.start_rename_tab(ctx, tab_idx);
+                }
                 TabContextAction::Duplicate => {
                     if let Err(err) = self.duplicate_tab(ctx, tab_idx) {
                         self.last_error = Some(err.to_string());
                     }
+                }
+                TabContextAction::TogglePin => {
+                    self.toggle_pin_tab(ctx, tab_idx);
                 }
                 TabContextAction::MoveLeft => {
                     self.move_tab(ctx, tab_idx, -1);
