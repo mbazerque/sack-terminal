@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use thiserror::Error;
@@ -14,6 +14,7 @@ use vte::{Params, Parser, Perform};
 const MAX_SCROLLBACK_LINES: usize = 1000;
 const TAB_STOP_WIDTH: usize = 8;
 const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const CWD_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub const DEFAULT_FG_RGB: [u8; 3] = [0xE2, 0xE8, 0xF0];
 pub const DEFAULT_BG_RGB: [u8; 3] = [0x11, 0x13, 0x15];
@@ -181,6 +182,7 @@ pub struct TerminalGrid {
     pending_wrap: bool,
     last_printed_char: char,
     osc_title: Option<String>,
+    osc_cwd: Option<PathBuf>,
 }
 
 impl TerminalGrid {
@@ -208,6 +210,7 @@ impl TerminalGrid {
             pending_wrap: false,
             last_printed_char: ' ',
             osc_title: None,
+            osc_cwd: None,
         }
     }
 
@@ -235,6 +238,10 @@ impl TerminalGrid {
 
     pub fn osc_title(&self) -> Option<&str> {
         self.osc_title.as_deref()
+    }
+
+    pub fn osc_cwd(&self) -> Option<&Path> {
+        self.osc_cwd.as_deref()
     }
 
     pub fn screen_rows(&self) -> &[Vec<Cell>] {
@@ -596,10 +603,63 @@ impl TerminalGrid {
         self.scrollback.clear();
         self.scrollback.shrink_to_fit();
         self.osc_title = None;
+        self.osc_cwd = None;
         self.rows = 0;
         self.cols = 0;
         self.scroll_offset = 0;
     }
+}
+
+fn from_hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) =
+                (from_hex_digit(bytes[idx + 1]), from_hex_digit(bytes[idx + 2]))
+            {
+                out.push((hi << 4) | lo);
+                idx += 3;
+                continue;
+            }
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+// OSC 7 carries `file://<host>/<percent-encoded-path>`. On Windows terminals,
+// the path portion starts with `/<drive>:/...` and must strip the leading slash.
+fn parse_osc7_cwd(raw: &str) -> Option<PathBuf> {
+    let rest = raw.trim().strip_prefix("file://")?;
+    let slash_idx = rest.find('/')?;
+    let decoded = decode_percent_encoded(&rest[slash_idx..])?;
+    if decoded.is_empty() {
+        return None;
+    }
+
+    let bytes = decoded.as_bytes();
+    if cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return Some(PathBuf::from(decoded[1..].replace('/', "\\")));
+    }
+
+    Some(PathBuf::from(decoded))
 }
 
 fn is_zero_width_char(c: char) -> bool {
@@ -682,6 +742,20 @@ impl Perform for TerminalGrid {
                     let trimmed = title.trim();
                     if !trimmed.is_empty() {
                         self.osc_title = Some(trimmed.to_string());
+                    }
+                }
+            } else if cmd == b"7" {
+                if let Ok(uri) = std::str::from_utf8(params[1]) {
+                    if let Some(path) = parse_osc7_cwd(uri) {
+                        self.osc_cwd = Some(path);
+                    }
+                }
+            } else if cmd == b"9" && params.len() >= 3 && params[1] == b"9" {
+                // OSC 9;9;<path> (ConEmu / Windows Terminal working-directory reporting)
+                if let Ok(raw_path) = std::str::from_utf8(params[2]) {
+                    let cleaned = raw_path.trim().trim_matches('"');
+                    if !cleaned.is_empty() {
+                        self.osc_cwd = Some(PathBuf::from(cleaned));
                     }
                 }
             }
@@ -1157,11 +1231,57 @@ mod proc_inspector {
 
         result
     }
+
+    pub fn extract_prompt_cwd(grid: &super::TerminalGrid) -> Option<std::path::PathBuf> {
+        let row = grid.screen.get(grid.cursor_row)?;
+        let limit = grid.cursor_col.min(row.len());
+        let mut prefix = String::with_capacity(limit);
+        for cell in &row[..limit] {
+            prefix.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+        }
+        let before_gt = prefix.rsplit_once('>')?.0.trim();
+        let candidate = before_gt.strip_prefix("PS ").unwrap_or(before_gt).trim();
+        let bytes = candidate.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let path = std::path::PathBuf::from(candidate);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        None
+    }
 }
 
 #[cfg(not(windows))]
 mod proc_inspector {
+    use std::path::PathBuf;
     use std::process::Command;
+
+    #[cfg(target_os = "linux")]
+    pub fn read_process_cwd(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn read_process_cwd(pid: u32) -> Option<PathBuf> {
+        let output = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines()
+            .find_map(|line| line.strip_prefix('n'))
+            .map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    pub fn read_process_cwd(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
 
     pub fn list_descendant_executables(root_pid: u32) -> Vec<String> {
         let Ok(output) = Command::new("ps").args(["-e", "-o", "pid=,ppid=,comm="]).output() else {
@@ -1252,6 +1372,7 @@ pub struct TerminalSession {
     alive: Arc<AtomicBool>,
     stop_monitor: Arc<AtomicBool>,
     active_agent: Arc<Mutex<Option<String>>>,
+    current_dir: Arc<Mutex<PathBuf>>,
     command_hint: Arc<Mutex<Option<String>>>,
     input_line_buf: String,
     reader_handle: Option<JoinHandle<()>>,
@@ -1307,6 +1428,7 @@ impl TerminalSession {
         let alive = Arc::new(AtomicBool::new(true));
         let stop_monitor = Arc::new(AtomicBool::new(false));
         let active_agent: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let current_dir = Arc::new(Mutex::new(cwd.to_path_buf()));
         let command_hint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let master = pair.master;
@@ -1387,42 +1509,93 @@ impl TerminalSession {
         let monitor_alive = Arc::clone(&alive);
         let monitor_stop = Arc::clone(&stop_monitor);
         let monitor_agent = Arc::clone(&active_agent);
+        let monitor_cwd = Arc::clone(&current_dir);
         let monitor_hint = Arc::clone(&command_hint);
         let monitor_notify = on_output;
 
         let monitor_handle = thread::spawn(move || {
+            // Keep subprocess-heavy agent polling on AGENT_POLL_INTERVAL while allowing
+            // lightweight CWD checks (e.g. Linux /proc/<pid>/cwd readlink) at CWD_POLL_INTERVAL.
+            let mut last_heavy_poll = Instant::now()
+                .checked_sub(AGENT_POLL_INTERVAL)
+                .unwrap_or_else(Instant::now);
+
             while !monitor_stop.load(Ordering::SeqCst) && monitor_alive.load(Ordering::SeqCst) {
-                let osc_title = monitor_grid
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.osc_title().map(ToOwned::to_owned));
-                let hint = monitor_hint.lock().ok().and_then(|h| h.clone());
+                let now = Instant::now();
+                let run_heavy_poll = now.duration_since(last_heavy_poll) >= AGENT_POLL_INTERVAL;
+                if run_heavy_poll {
+                    last_heavy_poll = now;
+                }
 
-                let detected =
-                    detect_foreground_agent(shell_pid, osc_title.as_deref(), hint.as_deref());
+                let (osc_title, osc_cwd, win_prompt_cwd) = match monitor_grid.lock() {
+                    Ok(g) => {
+                        #[cfg(windows)]
+                        let prompt_cwd = proc_inspector::extract_prompt_cwd(&g);
+                        #[cfg(not(windows))]
+                        let prompt_cwd: Option<PathBuf> = None;
 
-                // Si no hay ningún proceso hijo en primer plano, limpiar cualquier hint anterior
-                if detected.is_none() {
-                    if let Ok(mut h) = monitor_hint.lock() {
-                        *h = None;
+                        (
+                            g.osc_title().map(ToOwned::to_owned),
+                            g.osc_cwd().map(Path::to_path_buf),
+                            prompt_cwd,
+                        )
+                    }
+                    Err(_) => (None, None, None),
+                };
+
+                #[cfg(target_os = "linux")]
+                let os_cwd = shell_pid.and_then(proc_inspector::read_process_cwd);
+
+                #[cfg(all(not(windows), not(target_os = "linux")))]
+                let os_cwd = if run_heavy_poll {
+                    shell_pid.and_then(proc_inspector::read_process_cwd)
+                } else {
+                    None
+                };
+
+                #[cfg(windows)]
+                let os_cwd: Option<PathBuf> = None;
+
+                let candidate_cwd = os_cwd.or(osc_cwd).or(win_prompt_cwd);
+                let mut cwd_changed = false;
+                if let Some(next_dir) = candidate_cwd {
+                    if next_dir.is_dir() {
+                        if let Ok(mut guard) = monitor_cwd.lock() {
+                            if *guard != next_dir {
+                                *guard = next_dir;
+                                cwd_changed = true;
+                            }
+                        }
                     }
                 }
 
-                let mut changed = false;
-                if let Ok(mut guard) = monitor_agent.lock() {
-                    if *guard != detected {
-                        *guard = detected;
-                        changed = true;
+                let mut agent_changed = false;
+                if run_heavy_poll {
+                    let hint = monitor_hint.lock().ok().and_then(|h| h.clone());
+                    let detected =
+                        detect_foreground_agent(shell_pid, osc_title.as_deref(), hint.as_deref());
+
+                    if detected.is_none() {
+                        if let Ok(mut h) = monitor_hint.lock() {
+                            *h = None;
+                        }
+                    }
+
+                    if let Ok(mut guard) = monitor_agent.lock() {
+                        if *guard != detected {
+                            *guard = detected;
+                            agent_changed = true;
+                        }
                     }
                 }
 
-                if changed {
+                if cwd_changed || agent_changed {
                     if let Some(ref notify) = monitor_notify {
                         notify();
                     }
                 }
 
-                thread::sleep(AGENT_POLL_INTERVAL);
+                thread::sleep(CWD_POLL_INTERVAL);
             }
         });
 
@@ -1436,6 +1609,7 @@ impl TerminalSession {
             alive,
             stop_monitor,
             active_agent,
+            current_dir,
             command_hint,
             input_line_buf: String::new(),
             reader_handle: Some(reader_handle),
@@ -1454,6 +1628,10 @@ impl TerminalSession {
 
     pub fn active_agent(&self) -> Option<String> {
         self.active_agent.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        self.current_dir.lock().ok().map(|g| g.clone())
     }
 
     fn track_input_for_command_hint(&mut self, bytes: &[u8]) {
@@ -1964,5 +2142,66 @@ mod tests {
             parser.advance(&mut grid, *byte);
         }
         assert_eq!(grid.cursor_position(), (0, 40));
+    }
+
+    #[test]
+    fn test_osc7_and_osc9_cwd_parsing() {
+        let mut grid = TerminalGrid::new(4, 40);
+        let mut parser = Parser::new();
+
+        for byte in b"\x1b]7;file://localhost/tmp/my%20project\x07" {
+            parser.advance(&mut grid, *byte);
+        }
+        assert_eq!(grid.osc_cwd(), Some(Path::new("/tmp/my project")));
+
+        for byte in b"\x1b]9;9;\"/var/tmp\"\x07" {
+            parser.advance(&mut grid, *byte);
+        }
+        assert_eq!(grid.osc_cwd(), Some(Path::new("/var/tmp")));
+    }
+
+    #[test]
+    fn test_session_tracks_directory_change() -> Result<(), Box<dyn std::error::Error>> {
+        let base_temp = std::env::temp_dir().join(format!(
+            "sack_term_cwd_test_{}",
+            std::process::id()
+        ));
+        let sub_dir = base_temp.join("nested_folder");
+        std::fs::create_dir_all(&sub_dir)?;
+
+        let canonical_sub = std::fs::canonicalize(&sub_dir).unwrap_or_else(|_| sub_dir.clone());
+        let shell = if cfg!(windows) { "powershell.exe" } else { "sh" };
+        let mut session = TerminalSession::spawn(
+            SessionId(201),
+            shell,
+            &base_temp,
+            24,
+            80,
+            None,
+        )?;
+
+        let cd_cmd = format!("cd \"{}\"\r", sub_dir.display());
+        session.write_bytes(cd_cmd.as_bytes())?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed = session.current_dir();
+        while Instant::now() < deadline {
+            observed = session.current_dir();
+            if let Some(ref cur) = observed {
+                let canon_cur = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.clone());
+                if canon_cur == canonical_sub {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        session.close()?;
+        let _ = std::fs::remove_dir_all(&base_temp);
+
+        let final_canon = observed
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        assert_eq!(final_canon, Some(canonical_sub));
+        Ok(())
     }
 }

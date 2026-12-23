@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use git2::{Repository, Status, StatusOptions};
+use git2::{Repository, Sort, Status, StatusOptions};
 use ignore::WalkBuilder;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_SCAN_ENTRIES: usize = 15_000;
+const MAX_RECENT_COMMITS: usize = 30;
 const HEAVY_IGNORED_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -64,6 +65,12 @@ pub struct GitFileChange {
     pub status: GitStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitSummary {
+    pub short_id: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct GitInfo {
     pub is_repo: bool,
@@ -71,6 +78,7 @@ pub struct GitInfo {
     pub modified_files: Vec<String>,
     pub untracked_files: Vec<String>,
     pub recent_changes: Vec<GitFileChange>,
+    pub recent_commits: Vec<GitCommitSummary>,
     pub status_by_path: HashMap<PathBuf, GitStatus>,
 }
 
@@ -82,6 +90,7 @@ impl Default for GitInfo {
             modified_files: Vec::new(),
             untracked_files: Vec::new(),
             recent_changes: Vec::new(),
+            recent_commits: Vec::new(),
             status_by_path: HashMap::new(),
         }
     }
@@ -136,14 +145,25 @@ pub fn read_git_info(root: &Path) -> GitInfo {
         Ok(head) => {
             if head.is_branch() {
                 head.shorthand().unwrap_or("HEAD").to_string()
+            } else if let Some(oid) = head.target() {
+                let hex = oid.to_string();
+                let short = hex.get(..7).unwrap_or(&hex);
+                format!("HEAD ({short})")
             } else {
                 String::from("detached")
             }
         }
-        Err(_) => {
-            // Repositorio recién inicializado sin commits aún
-            String::from("main")
-        }
+        // Unborn HEAD (fresh `git init` before first commit): read symbolic target from HEAD
+        Err(_) => repo
+            .find_reference("HEAD")
+            .ok()
+            .and_then(|reference| {
+                reference
+                    .symbolic_target()
+                    .and_then(|target| target.strip_prefix("refs/heads/"))
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| String::from("main")),
     };
 
     let mut opts = StatusOptions::new();
@@ -203,14 +223,47 @@ pub fn read_git_info(root: &Path) -> GitInfo {
         }
     }
 
+    let recent_commits = read_recent_commits(&repo, MAX_RECENT_COMMITS);
+
     GitInfo {
         is_repo: true,
         branch,
         modified_files,
         untracked_files,
         recent_changes,
+        recent_commits,
         status_by_path,
     }
+}
+
+fn read_recent_commits(repo: &Repository, limit: usize) -> Vec<GitCommitSummary> {
+    let Ok(mut revwalk) = repo.revwalk() else {
+        return Vec::new();
+    };
+    let _ = revwalk.set_sorting(Sort::TIME);
+    if revwalk.push_head().is_err() {
+        return Vec::new();
+    }
+
+    let mut commits = Vec::new();
+    for oid_res in revwalk.take(limit) {
+        let Ok(oid) = oid_res else {
+            continue;
+        };
+        let Ok(commit) = repo.find_commit(oid) else {
+            continue;
+        };
+        let hex = oid.to_string();
+        let short_id = hex.get(..7).unwrap_or(&hex).to_string();
+        let summary = commit
+            .summary()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(no message)")
+            .to_string();
+        commits.push(GitCommitSummary { short_id, summary });
+    }
+    commits
 }
 
 fn classify_git_status(st: Status) -> GitStatus {
@@ -312,6 +365,7 @@ pub fn scan_workspace_with_git(
     git_info.modified_files.shrink_to_fit();
     git_info.untracked_files.shrink_to_fit();
     git_info.recent_changes.shrink_to_fit();
+    git_info.recent_commits.shrink_to_fit();
 
     Ok(nodes)
 }
@@ -493,6 +547,17 @@ impl WorkspaceWatcher {
             }
         }
 
+        // Watch `.git` HEAD/index (non-recursive) and `.git/refs` (recursive) so branch
+        // checkouts and new commits refresh the sidebar without monitoring `.git/objects`.
+        if let Ok(repo) = Repository::discover(root) {
+            let git_dir = repo.path();
+            let _ = watcher.watch(git_dir, RecursiveMode::NonRecursive);
+            let refs_dir = git_dir.join("refs");
+            if refs_dir.is_dir() {
+                let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+            }
+        }
+
         thread::spawn(move || {
             while raw_rx.recv().is_ok() {
                 // Ventana de debounce de ~200 ms: drenar ráfagas de eventos continuos
@@ -522,5 +587,68 @@ impl WorkspaceWatcher {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::Signature;
+
+    #[test]
+    fn test_read_git_info_unborn_and_commits() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sack_project_tree_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)?;
+
+        let repo = Repository::init(&temp_dir)?;
+        repo.set_head("refs/heads/main")?;
+
+        let unborn_info = read_git_info(&temp_dir);
+        assert!(unborn_info.is_repo);
+        assert_eq!(unborn_info.branch, "main");
+        assert!(unborn_info.recent_commits.is_empty());
+
+        std::fs::write(temp_dir.join("hello.txt"), "hello\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("hello.txt"))?;
+        index.write()?;
+        let tree_oid = index.write_tree()?;
+        let tree = repo.find_tree(tree_oid)?;
+        let sig = Signature::now("Test User", "test@example.com")?;
+        let first_oid = repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "feat: initial commit",
+            &tree,
+            &[],
+        )?;
+        let first_commit = repo.find_commit(first_oid)?;
+        let second_oid = repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "fix: second commit",
+            &tree,
+            &[&first_commit],
+        )?;
+
+        let info = read_git_info(&temp_dir);
+        assert!(info.is_repo);
+        assert_eq!(info.branch, "main");
+        assert_eq!(info.recent_commits.len(), 2);
+        assert_eq!(info.recent_commits[0].summary, "fix: second commit");
+        assert_eq!(
+            info.recent_commits[0].short_id,
+            second_oid.to_string()[..7]
+        );
+        assert_eq!(info.recent_commits[1].summary, "feat: initial commit");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
     }
 }
