@@ -6,7 +6,7 @@ Native, cross-platform terminal emulator written in Rust using `eframe`/`egui` (
 
 - **Borderless Chrome-style tabs**: unified titlebar (`with_decorations(false)`), tab pinning, color dots, inline renaming, duplication, and a titlebar dropdown menu.
 - **Split panes**: vertical (`Split Right`) and horizontal (`Split Down`) splits per tab, pane focus cycling, and docking inactive single-pane tabs into the active split.
-- **Project & Git sidebar**: collapsible file tree respecting `.gitignore` (`ignore`), live filesystem watching (`notify`), click-to-insert relative paths into the active terminal, and an integrated Git status footer (`git2`).
+- **Project & Git sidebar**: dynamically tracks the active pane's working directory as you navigate folders (`cd`, tab switch, or split focus), displaying a collapsible `.gitignore`-aware file tree (`ignore`), live filesystem and `.git` ref watching (`notify`), click-to-insert relative paths, and a Git footer (`git2`) with the directory's active branch (`no-git` when uninitialized, or the active branch such as `main`) and scrollable recent commit history.
 - **Agent Usage & Quota view**: tracks per-pane token throughput and parses `/usage` output from terminal grids.
 - **Themes & TOML configuration**: 4 built-in themes (`sack-dark`, `nord-slate`, `amber-carbon`, `catppuccin-mocha`), configurable renderer backend (`glow` or `wgpu`), font family/size, default shell, and rebindable shortcuts via the Settings modal or `config.toml`.
 
@@ -103,6 +103,16 @@ sudo install -m 755 target/release/app-ui /usr/local/bin/sack-terminal
 - **Titlebar menu** (top-right menu button): `New Tab`, `Agent Usage & Quota`, `Settings...`, and `About Sack Terminal`.
 - **Close active modal/menu**: `Esc`.
 
+### Dynamic Sidebar & Git Footer
+
+The sidebar stays synchronized with the focused terminal pane's current working directory:
+
+- **Directory tracking**: `term-core` resolves the active shell directory via kernel procfs (`/proc/<pid>/cwd` on Linux), `lsof` on macOS, and `OSC 7` (`file://`) / `OSC 9;9` sequences (with PowerShell and `cmd.exe` prompt fallback on Windows).
+- **Automatic workspace reload**: entering a different folder reloads the file tree asynchronously, resets and rebinds the `notify` watcher to the new directory, and spawns new tabs or split panes in that folder.
+- **Branch & commit log**:
+  - Folders outside a Git repository display `no-git` with an empty footer below.
+  - Folders inside a Git repository display the checked-out branch (e.g. `main`, including unborn branches right after `git init`), an uncommitted change count badge on the right when dirty, and the recent commit history (`short_id` + commit summary) directly below. Clicking a file or commit inserts its relative path or short hash into the active terminal.
+
 ### Configuration
 
 `app-config` loads `config.toml` from the current working directory when running inside a project/workspace with `config.toml` or `Cargo.toml`. Otherwise it uses:
@@ -116,10 +126,10 @@ Themes (`sack-dark`, `nord-slate`, `amber-carbon`, `catppuccin-mocha`) and keybi
 
 The workspace is split into 4 crates with strict boundaries between core logic and UI:
 
-- `crates/term-core` — PTY management (`portable-pty`), VT/ANSI parser (`vte`), and in-memory cell grid with scrollback. No UI dependencies.
-- `crates/project-tree` — `.gitignore`-aware file scanner (`ignore`), filesystem watcher (`notify`), and Git repository status (`git2`). No UI dependencies.
+- `crates/term-core` — PTY management (`portable-pty`), VT/ANSI parser (`vte`) including `OSC 7` / `OSC 9;9` directory reporting, live shell CWD and foreground agent monitoring, and in-memory cell grid with scrollback. No UI dependencies.
+- `crates/project-tree` — `.gitignore`-aware file scanner (`ignore`), filesystem and `.git/refs` watcher (`notify`), and Git repository branch, working-tree status, and commit history queries (`git2`). No UI dependencies.
 - `crates/app-config` — TOML configuration persistence (`serde`, `toml`), theme palettes, renderer selection, and keybinding definitions. No UI dependencies.
-- `crates/app-ui` — Binary crate (`eframe`/`egui`) handling GPU rendering, borderless titlebar/tabs, split layout, sidebar, settings modal, input dispatch, and the `/usage` parser.
+- `crates/app-ui` — Binary crate (`eframe`/`egui`) handling GPU rendering, borderless titlebar/tabs, split layout, CWD-synchronized sidebar and Git commit footer, settings modal, input dispatch, and the `/usage` parser.
 
 ## License
 
