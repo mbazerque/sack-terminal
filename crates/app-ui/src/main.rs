@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use app_config::{
     AppConfig, Keybinding, RendererBackend, ShortcutAction, ThemeId, ThemePalette,
-    MAX_GIT_PANEL_HEIGHT, MIN_GIT_PANEL_HEIGHT, MIN_SIDEBAR_WIDTH,
+    MIN_SIDEBAR_WIDTH,
 };
 use egui::{
     Color32, Context, CursorIcon, Event, FontFamily, FontId, Key, Margin, Pos2, Rect, Sense,
@@ -24,6 +24,7 @@ use usage::{render_usage_tab, SessionUsageRow, UsageTracker, UsageUiAction};
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
+const GIT_FOOTER_HEIGHT: f32 = 28.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 const ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const REPO_URL: &str = "https://github.com/mbazerque/sack-terminal";
@@ -2219,25 +2220,17 @@ impl SackTerminalApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, ctx: &Context, panel_rect: Rect, colors: &UiColors) {
         let mut tree_actions: Vec<TreeAction> = Vec::new();
         let mut save_sidebar_width = false;
-        let mut save_git_panel_height = false;
 
         ui.painter().rect_filled(panel_rect, 0.0, colors.sidebar_bg);
 
-        let max_avail_git_height = (panel_rect.height() - 48.0)
-            .clamp(MIN_GIT_PANEL_HEIGHT, MAX_GIT_PANEL_HEIGHT);
-        let footer_height = AppConfig::clamp_git_panel_height(self.config.git_panel_height)
-            .min(max_avail_git_height);
-
+        let footer_height = GIT_FOOTER_HEIGHT.min(panel_rect.height().max(0.0));
         let footer_rect = Rect::from_min_size(
-            Pos2::new(
-                panel_rect.min.x,
-                (panel_rect.max.y - footer_height).max(panel_rect.min.y),
-            ),
+            Pos2::new(panel_rect.min.x, panel_rect.max.y - footer_height),
             Vec2::new(panel_rect.width(), footer_height),
         );
         let tree_rect = Rect::from_min_max(
             panel_rect.min,
-            Pos2::new(panel_rect.max.x - 1.0, footer_rect.min.y - 1.0),
+            Pos2::new(panel_rect.max.x - 1.0, (footer_rect.min.y - 1.0).max(panel_rect.min.y)),
         );
 
         if tree_rect.height() > 10.0 {
@@ -2280,7 +2273,7 @@ impl SackTerminalApp {
                 });
         }
 
-        {
+        if footer_rect.height() >= 14.0 {
             let painter = ui.painter_at(footer_rect);
             painter.rect_filled(footer_rect, 0.0, colors.sidebar_bg);
             painter.line_segment(
@@ -2291,171 +2284,51 @@ impl SackTerminalApp {
                 Stroke::new(1.0_f32, colors.border),
             );
 
-            let top_row_y = footer_rect.min.y + 16.0;
-
-            let branch_color = if !self.git_info.is_repo {
-                colors.muted_text
-            } else if self.git_info.recent_changes.is_empty() {
-                colors.accent
-            } else {
-                colors.git_branch
-            };
-
+            let center_y = footer_rect.center().y;
             let branch_font = FontId::new(11.0, FontFamily::Monospace);
-            let branch_label = Self::truncate_with_ellipsis(
-                ui,
-                &self.git_info.branch,
-                &branch_font,
-                (footer_rect.width() - 40.0).max(16.0),
-            );
-            painter.text(
-                Pos2::new(footer_rect.min.x + 12.0, top_row_y),
-                egui::Align2::LEFT_CENTER,
-                branch_label,
-                branch_font,
-                branch_color,
-            );
 
-            let total_changes = self.git_info.recent_changes.len();
-            if total_changes > 0 {
+            if !self.git_info.is_repo {
                 painter.text(
-                    Pos2::new(footer_rect.max.x - 10.0, top_row_y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{total_changes}"),
-                    FontId::new(10.5, FontFamily::Monospace),
-                    colors.git_modified,
+                    Pos2::new(footer_rect.min.x + 12.0, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    "no-git",
+                    branch_font,
+                    colors.muted_text,
                 );
-            }
-
-            let git_list_rect = Rect::from_min_max(
-                Pos2::new(footer_rect.min.x, footer_rect.min.y + 26.0),
-                Pos2::new(footer_rect.max.x - 1.0, footer_rect.max.y),
-            );
-            if self.git_info.is_repo && git_list_rect.height() > 12.0 {
-                if self.git_info.recent_commits.is_empty() {
-                    ui.painter_at(git_list_rect).text(
-                        Pos2::new(footer_rect.min.x + 12.0, git_list_rect.min.y + 10.0),
-                        egui::Align2::LEFT_CENTER,
-                        "No commits yet",
-                        FontId::new(10.5, FontFamily::Monospace),
-                        colors.muted_text,
-                    );
+            } else {
+                let total_changes = self.git_info.recent_changes.len();
+                let branch_color = if total_changes == 0 {
+                    colors.accent
                 } else {
-                    let mut git_child_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(git_list_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    colors.git_branch
+                };
+                let right_reserved = if total_changes > 0 { 56.0 } else { 24.0 };
+                let branch_label = Self::truncate_with_ellipsis(
+                    ui,
+                    &self.git_info.branch,
+                    &branch_font,
+                    (footer_rect.width() - right_reserved).max(16.0),
+                );
+                painter.text(
+                    Pos2::new(footer_rect.min.x + 12.0, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    branch_label,
+                    branch_font,
+                    branch_color,
+                );
+
+                if total_changes > 0 {
+                    painter.text(
+                        Pos2::new(footer_rect.max.x - 10.0, center_y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("● {total_changes}"),
+                        FontId::new(10.5, FontFamily::Monospace),
+                        colors.git_modified,
                     );
-                    git_child_ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-                    let commit_font = FontId::new(10.5, FontFamily::Monospace);
-                    let row_w = (git_list_rect.width() - 12.0).max(20.0);
-
-                    egui::ScrollArea::vertical()
-                        .id_salt(("git_commits_scroll", &self.cwd))
-                        .auto_shrink([false, false])
-                        .show(&mut git_child_ui, |scroll_ui| {
-                            let char_w = scroll_ui
-                                .fonts(|f| {
-                                    f.glyph_width(&commit_font, 'M')
-                                        .max(f.glyph_width(&commit_font, ' '))
-                                })
-                                .max(1.0);
-
-                            for (idx, commit) in self.git_info.recent_commits.iter().enumerate() {
-                                let (row_outer_rect, _) = scroll_ui.allocate_exact_size(
-                                    Vec2::new(git_list_rect.width(), 18.0),
-                                    Sense::hover(),
-                                );
-                                let item_rect = Rect::from_min_size(
-                                    Pos2::new(row_outer_rect.min.x + 6.0, row_outer_rect.min.y),
-                                    Vec2::new(row_w, 17.0),
-                                );
-                                let item_id = scroll_ui.make_persistent_id((
-                                    "git_commit_item",
-                                    idx,
-                                    &commit.short_id,
-                                ));
-                                let item_resp =
-                                    scroll_ui.interact(item_rect, item_id, Sense::click());
-
-                                if scroll_ui.is_rect_visible(item_rect) {
-                                    let row_painter = scroll_ui.painter_at(item_rect);
-                                    if item_resp.hovered() {
-                                        row_painter.rect_filled(
-                                            item_rect,
-                                            2.0,
-                                            colors.row_hover_bg,
-                                        );
-                                    }
-
-                                    let item_cy = item_rect.center().y;
-                                    let hash_x = footer_rect.min.x + 12.0;
-                                    row_painter.text(
-                                        Pos2::new(hash_x, item_cy),
-                                        egui::Align2::LEFT_CENTER,
-                                        &commit.short_id,
-                                        commit_font.clone(),
-                                        colors.muted_text,
-                                    );
-
-                                    let hash_cols = commit.short_id.chars().count().max(7) as f32;
-                                    let msg_x = hash_x + hash_cols * char_w + 8.0;
-                                    let msg_avail_w =
-                                        (footer_rect.max.x - 10.0 - msg_x).max(16.0);
-                                    let display_msg = Self::truncate_with_ellipsis(
-                                        scroll_ui,
-                                        &commit.summary,
-                                        &commit_font,
-                                        msg_avail_w,
-                                    );
-                                    row_painter.text(
-                                        Pos2::new(msg_x, item_cy),
-                                        egui::Align2::LEFT_CENTER,
-                                        display_msg,
-                                        commit_font.clone(),
-                                        colors.file_text,
-                                    );
-                                }
-
-                                if item_resp.clicked() {
-                                    tree_actions
-                                        .push(TreeAction::SelectFile(commit.short_id.clone()));
-                                }
-                            }
-                            scroll_ui.add_space(4.0);
-                        });
                 }
             }
         }
 
-        // 4. Handle de redimensionamiento horizontal superior del panel de Git (cursor ResizeVertical)
-        {
-            let git_hit_rect = Rect::from_min_max(
-                Pos2::new(footer_rect.min.x, footer_rect.min.y - 3.0),
-                Pos2::new(footer_rect.max.x - 3.0, footer_rect.min.y + 3.0),
-            );
-            let git_resize_id = ui.make_persistent_id("git_panel_top_resize_handle");
-            let git_resize_resp = ui.interact(git_hit_rect, git_resize_id, Sense::drag());
-
-            if git_resize_resp.hovered() || git_resize_resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            if git_resize_resp.dragged() {
-                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let desired_h = (panel_rect.max.y - pos.y)
-                        .clamp(MIN_GIT_PANEL_HEIGHT, max_avail_git_height);
-                    self.config.git_panel_height =
-                        AppConfig::clamp_git_panel_height(desired_h);
-                    ctx.request_repaint();
-                }
-            }
-            if git_resize_resp.drag_stopped() {
-                save_git_panel_height = true;
-            }
-        }
-
-        // 5. Borde derecho del sidebar (1px solid) y handle de arrastre (área de hit de 6px, cursor ResizeHorizontal)
         ui.painter().line_segment(
             [
                 Pos2::new(panel_rect.max.x - 0.5, panel_rect.min.y),
@@ -2488,14 +2361,6 @@ impl SackTerminalApp {
 
         if save_sidebar_width {
             if let Err(err) = self.config.set_sidebar_width(self.config.sidebar_width) {
-                self.last_error = Some(err.to_string());
-            }
-        }
-        if save_git_panel_height {
-            if let Err(err) = self
-                .config
-                .set_git_panel_height(self.config.git_panel_height)
-            {
                 self.last_error = Some(err.to_string());
             }
         }
