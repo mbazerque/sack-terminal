@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use app_config::{
     AppConfig, Keybinding, RendererBackend, ShortcutAction, ThemeId, ThemePalette,
-    MAX_GIT_PANEL_HEIGHT, MIN_GIT_PANEL_HEIGHT, MIN_SIDEBAR_WIDTH,
+    MIN_SIDEBAR_WIDTH,
 };
 use egui::{
     Color32, Context, CursorIcon, Event, FontFamily, FontId, Key, Margin, Pos2, Rect, Sense,
@@ -24,6 +24,7 @@ use usage::{render_usage_tab, SessionUsageRow, UsageTracker, UsageUiAction};
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
+const STATUS_BAR_HEIGHT: f32 = 22.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 const ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const REPO_URL: &str = "https://github.com/mbazerque/sack-terminal";
@@ -749,6 +750,14 @@ enum PaneContextAction {
     ClearTerminal,
 }
 
+type WorkspaceLoadPayload = (
+    u64,
+    bool,
+    GitInfo,
+    Vec<FileNode>,
+    Option<WorkspaceWatcher>,
+);
+
 pub struct SackTerminalApp {
     config: AppConfig,
     cached_colors: UiColors,
@@ -757,7 +766,8 @@ pub struct SackTerminalApp {
     expanded_dirs: HashSet<PathBuf>,
     git_info: GitInfo,
     watcher: Option<WorkspaceWatcher>,
-    initial_load_rx: Option<std::sync::mpsc::Receiver<(GitInfo, Vec<FileNode>, Option<WorkspaceWatcher>)>>,
+    workspace_load_gen: u64,
+    workspace_load_rx: Option<std::sync::mpsc::Receiver<WorkspaceLoadPayload>>,
     tabs: Vec<TabEntry>,
     active_tab: usize,
     editing_tab: Option<(usize, String, bool)>,
@@ -782,22 +792,6 @@ impl SackTerminalApp {
         Self::configure_visuals(&cc.egui_ctx, &config.theme);
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-        let (init_tx, init_rx) = std::sync::mpsc::channel();
-        let bg_cwd = cwd.clone();
-        let repaint_ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || {
-            let mut git_info = read_git_info(&bg_cwd);
-            let tree_nodes = scan_workspace_with_git(&bg_cwd, &mut git_info).unwrap_or_default();
-            let watcher_repaint = repaint_ctx.clone();
-            let watcher_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                watcher_repaint.request_repaint();
-            });
-            let watcher = WorkspaceWatcher::new(&bg_cwd, Some(watcher_cb)).ok();
-            let _ = init_tx.send((git_info, tree_nodes, watcher));
-            repaint_ctx.request_repaint();
-        });
-
         let initial_size = (36, 115);
 
         let mut app = Self {
@@ -808,7 +802,8 @@ impl SackTerminalApp {
             expanded_dirs: HashSet::new(),
             git_info: GitInfo::default(),
             watcher: None,
-            initial_load_rx: Some(init_rx),
+            workspace_load_gen: 0,
+            workspace_load_rx: None,
             tabs: Vec::new(),
             active_tab: 0,
             editing_tab: None,
@@ -827,6 +822,7 @@ impl SackTerminalApp {
             last_error: None,
         };
 
+        app.spawn_workspace_loader(&cc.egui_ctx, true);
         app.spawn_tab(&cc.egui_ctx, initial_size.0, initial_size.1)?;
         Ok(app)
     }
@@ -841,11 +837,68 @@ impl SackTerminalApp {
         }
     }
 
-    fn refresh_workspace(&mut self) {
+    // Monotonic `workspace_load_gen` discards stale background scans when the user
+    // changes directories or switches tabs rapidly before an earlier scan completes.
+    fn spawn_workspace_loader(&mut self, ctx: &Context, reset_expanded: bool) {
+        self.workspace_load_gen = self.workspace_load_gen.wrapping_add(1);
+        let load_gen = self.workspace_load_gen;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.workspace_load_rx = Some(rx);
+
+        let bg_cwd = self.cwd.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut git_info = read_git_info(&bg_cwd);
+            let tree_nodes = scan_workspace_with_git(&bg_cwd, &mut git_info).unwrap_or_default();
+            let watcher_repaint = repaint_ctx.clone();
+            let watcher_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                watcher_repaint.request_repaint();
+            });
+            let watcher = WorkspaceWatcher::new(&bg_cwd, Some(watcher_cb)).ok();
+            let _ = tx.send((load_gen, reset_expanded, git_info, tree_nodes, watcher));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn switch_workspace_cwd(&mut self, ctx: &Context, next_cwd: PathBuf) {
+        if next_cwd == self.cwd || !next_cwd.is_dir() {
+            return;
+        }
+        self.cwd = next_cwd;
+        self.watcher = None;
+        self.expanded_dirs.clear();
+        self.spawn_workspace_loader(ctx, true);
+    }
+
+    fn sync_cwd_from_active_pane(&mut self, ctx: &Context) {
+        let pane_cwd = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.focused_pane())
+            .and_then(|pane| pane.session.current_dir());
+
+        if let Some(next_cwd) = pane_cwd {
+            if next_cwd != self.cwd && next_cwd.is_dir() {
+                self.switch_workspace_cwd(ctx, next_cwd);
+            }
+        }
+    }
+
+    fn refresh_workspace(&mut self, ctx: &Context) {
+        let was_repo = self.git_info.is_repo;
+        let prev_top_dirs = self.tree_nodes.iter().filter(|n| n.is_dir).count();
         self.git_info = read_git_info(&self.cwd);
         match scan_workspace_with_git(&self.cwd, &mut self.git_info) {
             Ok(nodes) => {
+                let new_top_dirs = nodes.iter().filter(|n| n.is_dir).count();
                 self.tree_nodes = nodes;
+                if was_repo != self.git_info.is_repo || new_top_dirs != prev_top_dirs {
+                    let watcher_repaint = ctx.clone();
+                    let watcher_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        watcher_repaint.request_repaint();
+                    });
+                    self.watcher = WorkspaceWatcher::new(&self.cwd, Some(watcher_cb)).ok();
+                }
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2167,28 +2220,14 @@ impl SackTerminalApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, ctx: &Context, panel_rect: Rect, colors: &UiColors) {
         let mut tree_actions: Vec<TreeAction> = Vec::new();
         let mut save_sidebar_width = false;
-        let mut save_git_panel_height = false;
 
         ui.painter().rect_filled(panel_rect, 0.0, colors.sidebar_bg);
 
-        let max_avail_git_height = (panel_rect.height() - 48.0)
-            .clamp(MIN_GIT_PANEL_HEIGHT, MAX_GIT_PANEL_HEIGHT);
-        let footer_height = AppConfig::clamp_git_panel_height(self.config.git_panel_height)
-            .min(max_avail_git_height);
-
-        let footer_rect = Rect::from_min_size(
-            Pos2::new(
-                panel_rect.min.x,
-                (panel_rect.max.y - footer_height).max(panel_rect.min.y),
-            ),
-            Vec2::new(panel_rect.width(), footer_height),
-        );
         let tree_rect = Rect::from_min_max(
             panel_rect.min,
-            Pos2::new(panel_rect.max.x - 1.0, footer_rect.min.y - 1.0),
+            Pos2::new(panel_rect.max.x - 1.0, panel_rect.max.y),
         );
 
-        // 1. Árbol de Archivos (arranca directo arriba con un pequeño padding superior)
         if tree_rect.height() > 10.0 {
             let mut child_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -2198,184 +2237,37 @@ impl SackTerminalApp {
             child_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
             egui::ScrollArea::vertical()
-                .id_salt("project_tree_scroll")
+                .id_salt(("project_tree_scroll", &self.cwd))
                 .auto_shrink([false, false])
                 .show(&mut child_ui, |scroll_ui| {
                     scroll_ui.add_space(6.0);
-                    Self::render_tree_nodes(
-                        scroll_ui,
-                        &self.tree_nodes,
-                        &self.expanded_dirs,
-                        0,
-                        &mut tree_actions,
-                        colors,
-                    );
+                    if self.tree_nodes.is_empty() && self.workspace_load_rx.is_none() {
+                        let avail_w = scroll_ui.available_width().max(80.0);
+                        let (empty_rect, _) = scroll_ui.allocate_exact_size(
+                            Vec2::new(avail_w, TREE_ROW_HEIGHT),
+                            Sense::hover(),
+                        );
+                        scroll_ui.painter_at(empty_rect).text(
+                            Pos2::new(empty_rect.min.x + 12.0, empty_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Empty folder",
+                            FontId::new(11.0, FontFamily::Monospace),
+                            colors.muted_text,
+                        );
+                    } else {
+                        Self::render_tree_nodes(
+                            scroll_ui,
+                            &self.tree_nodes,
+                            &self.expanded_dirs,
+                            0,
+                            &mut tree_actions,
+                            colors,
+                        );
+                    }
                     scroll_ui.add_space(6.0);
                 });
         }
 
-        // 3. Sección inferior de Git
-        {
-            let painter = ui.painter_at(footer_rect);
-            painter.rect_filled(footer_rect, 0.0, colors.sidebar_bg);
-            painter.line_segment(
-                [
-                    Pos2::new(footer_rect.min.x, footer_rect.min.y),
-                    Pos2::new(footer_rect.max.x, footer_rect.min.y),
-                ],
-                Stroke::new(1.0_f32, colors.border),
-            );
-
-            let top_row_y = footer_rect.min.y + 16.0;
-
-            let branch_color = if !self.git_info.is_repo {
-                colors.muted_text
-            } else if self.git_info.recent_changes.is_empty() {
-                colors.accent
-            } else {
-                colors.git_branch
-            };
-
-            let branch_font = FontId::new(11.0, FontFamily::Monospace);
-            let branch_label = Self::truncate_with_ellipsis(
-                ui,
-                &self.git_info.branch,
-                &branch_font,
-                (footer_rect.width() - 40.0).max(16.0),
-            );
-            painter.text(
-                Pos2::new(footer_rect.min.x + 12.0, top_row_y),
-                egui::Align2::LEFT_CENTER,
-                branch_label,
-                branch_font,
-                branch_color,
-            );
-
-            let total_changes = self.git_info.recent_changes.len();
-            if total_changes > 0 {
-                painter.text(
-                    Pos2::new(footer_rect.max.x - 10.0, top_row_y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{total_changes}"),
-                    FontId::new(10.5, FontFamily::Monospace),
-                    colors.git_modified,
-                );
-            }
-
-            let git_list_rect = Rect::from_min_max(
-                Pos2::new(footer_rect.min.x, footer_rect.min.y + 26.0),
-                Pos2::new(footer_rect.max.x - 1.0, footer_rect.max.y),
-            );
-            if git_list_rect.height() > 12.0 && !self.git_info.recent_changes.is_empty() {
-                let mut git_child_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(git_list_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                git_child_ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-                let change_font = FontId::new(10.5, FontFamily::Monospace);
-                let row_w = (git_list_rect.width() - 12.0).max(20.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("git_changes_scroll")
-                    .auto_shrink([false, false])
-                    .show(&mut git_child_ui, |scroll_ui| {
-                        for change in &self.git_info.recent_changes {
-                            let (row_outer_rect, _) = scroll_ui.allocate_exact_size(
-                                Vec2::new(git_list_rect.width(), 18.0),
-                                Sense::hover(),
-                            );
-                            let item_rect = Rect::from_min_size(
-                                Pos2::new(row_outer_rect.min.x + 6.0, row_outer_rect.min.y),
-                                Vec2::new(row_w, 17.0),
-                            );
-                            let item_id = scroll_ui
-                                .make_persistent_id(("git_change_item", &change.rel_path));
-                            let item_resp =
-                                scroll_ui.interact(item_rect, item_id, Sense::click());
-
-                            if scroll_ui.is_rect_visible(item_rect) {
-                                let row_painter = scroll_ui.painter_at(item_rect);
-                                if item_resp.hovered() {
-                                    row_painter.rect_filled(
-                                        item_rect,
-                                        2.0,
-                                        colors.row_hover_bg,
-                                    );
-                                }
-
-                                let (badge_ch, badge_color) = match change.status {
-                                    GitStatus::Untracked | GitStatus::Added => {
-                                        ('+', colors.accent)
-                                    }
-                                    GitStatus::Deleted => {
-                                        ('-', Color32::from_rgb(0xEF, 0x44, 0x44))
-                                    }
-                                    _ => ('●', colors.git_modified),
-                                };
-
-                                let item_cy = item_rect.center().y;
-                                row_painter.text(
-                                    Pos2::new(footer_rect.min.x + 14.0, item_cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    badge_ch.to_string(),
-                                    change_font.clone(),
-                                    badge_color,
-                                );
-
-                                let display_name = Self::truncate_with_ellipsis(
-                                    scroll_ui,
-                                    &change.rel_path,
-                                    &change_font,
-                                    (footer_rect.width() - 36.0).max(16.0),
-                                );
-                                row_painter.text(
-                                    Pos2::new(footer_rect.min.x + 28.0, item_cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    display_name,
-                                    change_font.clone(),
-                                    colors.file_text,
-                                );
-                            }
-
-                            if item_resp.clicked() {
-                                tree_actions
-                                    .push(TreeAction::SelectFile(change.rel_path.clone()));
-                            }
-                        }
-                        scroll_ui.add_space(4.0);
-                    });
-            }
-        }
-
-        // 4. Handle de redimensionamiento horizontal superior del panel de Git (cursor ResizeVertical)
-        {
-            let git_hit_rect = Rect::from_min_max(
-                Pos2::new(footer_rect.min.x, footer_rect.min.y - 3.0),
-                Pos2::new(footer_rect.max.x - 3.0, footer_rect.min.y + 3.0),
-            );
-            let git_resize_id = ui.make_persistent_id("git_panel_top_resize_handle");
-            let git_resize_resp = ui.interact(git_hit_rect, git_resize_id, Sense::drag());
-
-            if git_resize_resp.hovered() || git_resize_resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            if git_resize_resp.dragged() {
-                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let desired_h = (panel_rect.max.y - pos.y)
-                        .clamp(MIN_GIT_PANEL_HEIGHT, max_avail_git_height);
-                    self.config.git_panel_height =
-                        AppConfig::clamp_git_panel_height(desired_h);
-                    ctx.request_repaint();
-                }
-            }
-            if git_resize_resp.drag_stopped() {
-                save_git_panel_height = true;
-            }
-        }
-
-        // 5. Borde derecho del sidebar (1px solid) y handle de arrastre (área de hit de 6px, cursor ResizeHorizontal)
         ui.painter().line_segment(
             [
                 Pos2::new(panel_rect.max.x - 0.5, panel_rect.min.y),
@@ -2411,14 +2303,6 @@ impl SackTerminalApp {
                 self.last_error = Some(err.to_string());
             }
         }
-        if save_git_panel_height {
-            if let Err(err) = self
-                .config
-                .set_git_panel_height(self.config.git_panel_height)
-            {
-                self.last_error = Some(err.to_string());
-            }
-        }
 
         for action in tree_actions {
             match action {
@@ -2431,6 +2315,63 @@ impl SackTerminalApp {
                     self.send_path_to_active_terminal(ctx, &rel_path);
                 }
             }
+        }
+    }
+
+    fn render_status_bar(&self, ui: &mut egui::Ui, bar_rect: Rect, colors: &UiColors) {
+        let painter = ui.painter_at(bar_rect);
+        painter.rect_filled(bar_rect, 0.0, colors.sidebar_bg);
+        painter.line_segment(
+            [
+                Pos2::new(bar_rect.min.x, bar_rect.min.y),
+                Pos2::new(bar_rect.max.x, bar_rect.min.y),
+            ],
+            Stroke::new(1.0_f32, colors.border),
+        );
+
+        let center_y = bar_rect.center().y;
+        let font = FontId::new(10.5, FontFamily::Monospace);
+
+        if !self.git_info.is_repo {
+            painter.text(
+                Pos2::new(bar_rect.min.x + 12.0, center_y),
+                egui::Align2::LEFT_CENTER,
+                "no-git",
+                font,
+                colors.muted_text,
+            );
+            return;
+        }
+
+        let total_changes = self.git_info.recent_changes.len();
+        let branch_color = if total_changes == 0 {
+            colors.accent
+        } else {
+            colors.git_branch
+        };
+        let right_reserved = if total_changes > 0 { 56.0 } else { 24.0 };
+        let branch_label = Self::truncate_with_ellipsis(
+            ui,
+            &self.git_info.branch,
+            &font,
+            (bar_rect.width() - right_reserved).max(16.0),
+        );
+        painter.text(
+            Pos2::new(bar_rect.min.x + 12.0, center_y),
+            egui::Align2::LEFT_CENTER,
+            branch_label,
+            font.clone(),
+            branch_color,
+        );
+
+        if total_changes > 0 {
+            painter.text(
+                Pos2::new(bar_rect.max.x - 12.0, center_y),
+                egui::Align2::RIGHT_CENTER,
+                format!("● {total_changes}"),
+                font,
+                colors.git_modified,
+            );
         }
     }
 
@@ -5696,20 +5637,35 @@ impl SackTerminalApp {
 
 impl eframe::App for SackTerminalApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if let Some(ref rx) = self.initial_load_rx {
-            if let Ok((git_info, tree_nodes, watcher)) = rx.try_recv() {
-                Self::seed_default_expanded(&tree_nodes, &mut self.expanded_dirs);
+        self.sync_cwd_from_active_pane(ctx);
+
+        let loaded_workspace = self.workspace_load_rx.as_ref().and_then(|rx| {
+            let mut latest = None;
+            while let Ok(payload) = rx.try_recv() {
+                latest = Some(payload);
+            }
+            latest
+        });
+        if let Some((load_gen, reset_expanded, git_info, tree_nodes, watcher)) = loaded_workspace {
+            if load_gen == self.workspace_load_gen {
+                if reset_expanded {
+                    self.expanded_dirs.clear();
+                    Self::seed_default_expanded(&tree_nodes, &mut self.expanded_dirs);
+                }
                 self.git_info = git_info;
                 self.tree_nodes = tree_nodes;
                 self.watcher = watcher;
-                self.initial_load_rx = None;
+                self.workspace_load_rx = None;
             }
         }
 
-        if let Some(ref watcher) = self.watcher {
-            if watcher.try_recv_change() {
-                self.refresh_workspace();
-            }
+        let fs_changed = self
+            .watcher
+            .as_ref()
+            .map(|w| w.try_recv_change())
+            .unwrap_or(false);
+        if fs_changed {
+            self.refresh_workspace(ctx);
         }
 
         let colors = self.cached_colors;
@@ -5750,14 +5706,28 @@ impl eframe::App for SackTerminalApp {
                     Vec2::new(full_rect.width(), TITLEBAR_HEIGHT),
                 );
                 let body_top = full_rect.min.y + TITLEBAR_HEIGHT;
+                let term_left = full_rect.min.x + sidebar_width;
+                let status_bar_height = if self.config.show_status_bar {
+                    STATUS_BAR_HEIGHT.min((full_rect.max.y - body_top).max(0.0))
+                } else {
+                    0.0
+                };
+                let canvas_bottom = (full_rect.max.y - status_bar_height).max(body_top);
 
                 let canvas_rect = Rect::from_min_max(
-                    Pos2::new(full_rect.min.x + sidebar_width, body_top),
-                    full_rect.max,
+                    Pos2::new(term_left, body_top),
+                    Pos2::new(full_rect.max.x, canvas_bottom),
                 );
 
                 self.render_title_bar(ui, ctx, titlebar_rect, sidebar_width, &colors);
                 self.render_terminal_canvas(ui, ctx, canvas_rect, &colors);
+                if self.config.show_status_bar && status_bar_height >= 14.0 {
+                    let status_bar_rect = Rect::from_min_max(
+                        Pos2::new(term_left, canvas_bottom),
+                        full_rect.max,
+                    );
+                    self.render_status_bar(ui, status_bar_rect, &colors);
+                }
                 if self.sidebar_open {
                     let sidebar_rect = Rect::from_min_max(
                         Pos2::new(full_rect.min.x, body_top),
