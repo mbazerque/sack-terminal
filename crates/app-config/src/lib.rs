@@ -291,6 +291,10 @@ fn default_git_panel_height() -> f32 {
     DEFAULT_GIT_PANEL_HEIGHT
 }
 
+fn default_show_status_bar() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keybinding {
     #[serde(default)]
@@ -546,6 +550,8 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     #[serde(default = "default_git_panel_height")]
     pub git_panel_height: f32,
+    #[serde(default = "default_show_status_bar")]
+    pub show_status_bar: bool,
     #[serde(default)]
     pub keybindings: KeybindingsConfig,
 }
@@ -561,6 +567,7 @@ impl Default for AppConfig {
             default_shell: Self::detect_default_shell(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             git_panel_height: DEFAULT_GIT_PANEL_HEIGHT,
+            show_status_bar: true,
             keybindings: KeybindingsConfig::default(),
         }
     }

@@ -5,6 +5,7 @@ font_size = 18.0
 default_shell = "/bin/bash"
 sidebar_width = 170.0
 git_panel_height = 320.0
+show_status_bar = true
 
 [theme]
 terminal_bg = "#1E222A"

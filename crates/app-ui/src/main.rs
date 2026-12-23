@@ -24,7 +24,7 @@ use usage::{render_usage_tab, SessionUsageRow, UsageTracker, UsageUiAction};
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const TREE_ROW_HEIGHT: f32 = 21.0;
 const TREE_INDENT_PX: f32 = 14.0;
-const GIT_FOOTER_HEIGHT: f32 = 28.0;
+const STATUS_BAR_HEIGHT: f32 = 22.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 const ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const REPO_URL: &str = "https://github.com/mbazerque/sack-terminal";
@@ -2223,14 +2223,9 @@ impl SackTerminalApp {
 
         ui.painter().rect_filled(panel_rect, 0.0, colors.sidebar_bg);
 
-        let footer_height = GIT_FOOTER_HEIGHT.min(panel_rect.height().max(0.0));
-        let footer_rect = Rect::from_min_size(
-            Pos2::new(panel_rect.min.x, panel_rect.max.y - footer_height),
-            Vec2::new(panel_rect.width(), footer_height),
-        );
         let tree_rect = Rect::from_min_max(
             panel_rect.min,
-            Pos2::new(panel_rect.max.x - 1.0, (footer_rect.min.y - 1.0).max(panel_rect.min.y)),
+            Pos2::new(panel_rect.max.x - 1.0, panel_rect.max.y),
         );
 
         if tree_rect.height() > 10.0 {
@@ -2271,62 +2266,6 @@ impl SackTerminalApp {
                     }
                     scroll_ui.add_space(6.0);
                 });
-        }
-
-        if footer_rect.height() >= 14.0 {
-            let painter = ui.painter_at(footer_rect);
-            painter.rect_filled(footer_rect, 0.0, colors.sidebar_bg);
-            painter.line_segment(
-                [
-                    Pos2::new(footer_rect.min.x, footer_rect.min.y),
-                    Pos2::new(footer_rect.max.x, footer_rect.min.y),
-                ],
-                Stroke::new(1.0_f32, colors.border),
-            );
-
-            let center_y = footer_rect.center().y;
-            let branch_font = FontId::new(11.0, FontFamily::Monospace);
-
-            if !self.git_info.is_repo {
-                painter.text(
-                    Pos2::new(footer_rect.min.x + 12.0, center_y),
-                    egui::Align2::LEFT_CENTER,
-                    "no-git",
-                    branch_font,
-                    colors.muted_text,
-                );
-            } else {
-                let total_changes = self.git_info.recent_changes.len();
-                let branch_color = if total_changes == 0 {
-                    colors.accent
-                } else {
-                    colors.git_branch
-                };
-                let right_reserved = if total_changes > 0 { 56.0 } else { 24.0 };
-                let branch_label = Self::truncate_with_ellipsis(
-                    ui,
-                    &self.git_info.branch,
-                    &branch_font,
-                    (footer_rect.width() - right_reserved).max(16.0),
-                );
-                painter.text(
-                    Pos2::new(footer_rect.min.x + 12.0, center_y),
-                    egui::Align2::LEFT_CENTER,
-                    branch_label,
-                    branch_font,
-                    branch_color,
-                );
-
-                if total_changes > 0 {
-                    painter.text(
-                        Pos2::new(footer_rect.max.x - 10.0, center_y),
-                        egui::Align2::RIGHT_CENTER,
-                        format!("● {total_changes}"),
-                        FontId::new(10.5, FontFamily::Monospace),
-                        colors.git_modified,
-                    );
-                }
-            }
         }
 
         ui.painter().line_segment(
@@ -2376,6 +2315,63 @@ impl SackTerminalApp {
                     self.send_path_to_active_terminal(ctx, &rel_path);
                 }
             }
+        }
+    }
+
+    fn render_status_bar(&self, ui: &mut egui::Ui, bar_rect: Rect, colors: &UiColors) {
+        let painter = ui.painter_at(bar_rect);
+        painter.rect_filled(bar_rect, 0.0, colors.sidebar_bg);
+        painter.line_segment(
+            [
+                Pos2::new(bar_rect.min.x, bar_rect.min.y),
+                Pos2::new(bar_rect.max.x, bar_rect.min.y),
+            ],
+            Stroke::new(1.0_f32, colors.border),
+        );
+
+        let center_y = bar_rect.center().y;
+        let font = FontId::new(10.5, FontFamily::Monospace);
+
+        if !self.git_info.is_repo {
+            painter.text(
+                Pos2::new(bar_rect.min.x + 12.0, center_y),
+                egui::Align2::LEFT_CENTER,
+                "no-git",
+                font,
+                colors.muted_text,
+            );
+            return;
+        }
+
+        let total_changes = self.git_info.recent_changes.len();
+        let branch_color = if total_changes == 0 {
+            colors.accent
+        } else {
+            colors.git_branch
+        };
+        let right_reserved = if total_changes > 0 { 56.0 } else { 24.0 };
+        let branch_label = Self::truncate_with_ellipsis(
+            ui,
+            &self.git_info.branch,
+            &font,
+            (bar_rect.width() - right_reserved).max(16.0),
+        );
+        painter.text(
+            Pos2::new(bar_rect.min.x + 12.0, center_y),
+            egui::Align2::LEFT_CENTER,
+            branch_label,
+            font.clone(),
+            branch_color,
+        );
+
+        if total_changes > 0 {
+            painter.text(
+                Pos2::new(bar_rect.max.x - 12.0, center_y),
+                egui::Align2::RIGHT_CENTER,
+                format!("● {total_changes}"),
+                font,
+                colors.git_modified,
+            );
         }
     }
 
@@ -5710,14 +5706,28 @@ impl eframe::App for SackTerminalApp {
                     Vec2::new(full_rect.width(), TITLEBAR_HEIGHT),
                 );
                 let body_top = full_rect.min.y + TITLEBAR_HEIGHT;
+                let term_left = full_rect.min.x + sidebar_width;
+                let status_bar_height = if self.config.show_status_bar {
+                    STATUS_BAR_HEIGHT.min((full_rect.max.y - body_top).max(0.0))
+                } else {
+                    0.0
+                };
+                let canvas_bottom = (full_rect.max.y - status_bar_height).max(body_top);
 
                 let canvas_rect = Rect::from_min_max(
-                    Pos2::new(full_rect.min.x + sidebar_width, body_top),
-                    full_rect.max,
+                    Pos2::new(term_left, body_top),
+                    Pos2::new(full_rect.max.x, canvas_bottom),
                 );
 
                 self.render_title_bar(ui, ctx, titlebar_rect, sidebar_width, &colors);
                 self.render_terminal_canvas(ui, ctx, canvas_rect, &colors);
+                if self.config.show_status_bar && status_bar_height >= 14.0 {
+                    let status_bar_rect = Rect::from_min_max(
+                        Pos2::new(term_left, canvas_bottom),
+                        full_rect.max,
+                    );
+                    self.render_status_bar(ui, status_bar_rect, &colors);
+                }
                 if self.sidebar_open {
                     let sidebar_rect = Rect::from_min_max(
                         Pos2::new(full_rect.min.x, body_top),
